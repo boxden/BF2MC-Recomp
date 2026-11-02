@@ -1,0 +1,12 @@
+# original game image (read-only, never committed)
+/game
+
+# generated artifacts
+/build/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.lib
+*.spv
