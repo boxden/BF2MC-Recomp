@@ -1,8 +1,15 @@
 # original game image (read-only, never committed)
 /game
+/iso
+/iso-decompile
 
 # generated artifacts
 /build/
+/build-pilot/
+/build-*/
+/assets/
+/saves/
+/out/
 *.obj
 *.pdb
 *.ilk
@@ -10,3 +17,32 @@
 *.dll
 *.lib
 *.spv
+
+# tool working data
+/tools/scratch/
+/tools/.tools/
+/tools/ghidra/project/
+/tools/ghidra/*.gpr
+/tools/ghidra/*.rep/
+*.gpr
+*.rep
+*.lock
+
+# editor / os
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.log
+
+# python bytecode
+__pycache__/
+*.pyc
+shot_*.bmp
+shot_*.png
+live.png
+
+# generated pixel-shader dumps (BF2MC_DUMP_PS)
+ps_*.bin
+ps_*.hlsl
