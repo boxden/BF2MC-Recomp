@@ -144,11 +144,18 @@ def refusal(member, known):
     if member.get("reads", 0) > stack_params(member["call"]):
         return "stack word beyond signature"
     direct_va = member.get("direct_va")
+    direct_specs = member.get("direct_targets") or (
+        [{"target": direct_va, "kind": member.get("direct_kind"),
+          "pops": member.get("direct_pops"), "args": member.get("direct_args"),
+          "ecx": member.get("direct_ecx"), "edx": member.get("direct_edx")}]
+        if direct_va else [])
+    direct_target_set = {int(spec["target"]) for spec in direct_specs}
     if direct_va:
         # A translated target is entered by the patch layer before the recorder can swap its
         # entry bytes; only an untranslated target is stepped over on both sides.
-        if direct_va in known:
-            return f"direct target {direct_va:#010x} is translated"
+        for target in sorted(direct_target_set):
+            if target in known:
+                return f"direct target {target:#010x} is translated"
     # The stand compares EAX under the member mask, so the return of a
     # call must be decided inside the callee. When the body's last action
     # before `ret` is a call to a callee that never writes EAX
@@ -330,7 +337,7 @@ def refusal(member, known):
                         if 0x10000000 <= target < 0x20000000:
                             return f"callee is outside the image at {cur:#010x}"
                         if direct_va:
-                            if (target & 0xFFFFFFFF) != int(direct_va):
+                            if (target & 0xFFFFFFFF) not in direct_target_set:
                                 return (f"direct body calls unexpected "
                                         f"{target & 0xFFFFFFFF:#010x}")
                             continue
@@ -402,39 +409,53 @@ def draft_text(va, member):
         if re.search(rf"\b{token}\b", text) and f"{token})" not in proto and f"{token}," not in proto and not proto.rstrip(";").endswith(token):
             return None, f"undeclared {token}"
     direct_va = member.get("direct_va")
+    direct_specs = member.get("direct_targets") or (
+        [{"target": direct_va, "kind": member.get("direct_kind"),
+          "pops": member.get("direct_pops"), "args": member.get("direct_args"),
+          "ecx": member.get("direct_ecx"), "edx": member.get("direct_edx")}]
+        if direct_va else [])
+    direct_by_target = {int(spec["target"]): spec for spec in direct_specs}
     if direct_va:
         want_calls = int(member.get("direct_calls", 1))
         if len(draft.calls) != want_calls:
             return None, f"direct draft calls={len(draft.calls)} stand={want_calls}"
+        called_targets = []
         for call_meta in draft.calls:
+            target = call_meta.get("target")
+            spec = direct_by_target.get(int(target)) if target is not None else None
+            if spec is None:
+                return None, f"direct draft target={target!r} not in stand targets"
             for key, got, want in (
-                    ("target", call_meta.get("target"), int(direct_va)),
-                    ("kind", call_meta.get("kind"), member["direct_kind"]),
-                    ("pops", int(call_meta.get("pops", -1)), int(member["direct_pops"])),
+                    ("kind", call_meta.get("kind"), spec["kind"]),
+                    ("pops", int(call_meta.get("pops", -1)), int(spec["pops"])),
                     ("arg_words", int(call_meta.get("arg_words", -1)),
-                     int(member["direct_args"])),
-                    ("ecx", bool(call_meta.get("ecx")), bool(member["direct_ecx"])),
-                    ("edx", bool(call_meta.get("edx")), bool(member["direct_edx"]))):
+                     int(spec["args"])),
+                    ("ecx", bool(call_meta.get("ecx")), bool(spec["ecx"])),
+                    ("edx", bool(call_meta.get("edx")), bool(spec["edx"]))):
                 if got != want:
-                    return None, f"direct draft {key}={got!r} stand={want!r}"
+                    return None, (f"direct draft {key}={got!r} stand={want!r} "
+                                  f"for target {int(target):#010x}")
             if len(call_meta.get("arg_exprs") or []) != int(call_meta.get("arg_words", -1)):
                 return None, "direct draft arg expressions mismatch"
-        if f"{int(direct_va):#010x}" not in text:
-            return None, "direct draft call target missing from body"
+            called_targets.append(int(target))
+        if set(called_targets) != set(direct_by_target):
+            return None, "direct draft called targets differ from stand targets"
+        for target in sorted(direct_by_target):
+            if f"{target:#010x}" not in text:
+                return None, f"direct draft call target {target:#010x} missing from body"
     # A raw `Fn_<VA>` cast carries no ECX. Such a call is right only when the
     # callee never reads ECX; when the drafter chose this form for an ECX-live
     # callee (guest_self_shape says dead, the callee's own call forwards ECX),
     # the translation enters it with garbage in ECX and the stand must fail.
     fns = sorted({int(m, 16) for m in re.findall(r"Fn_([0-9A-Fa-f]{8})\b", text)})
     if direct_va:
-        # The recorder replaces the target on both sides, so the target body
-        # never runs and its own shape/callee demands are not the question. The
-        # draft's rendered call must still name the admitted target only.
-        if member["direct_kind"] in ("cdecl", "stdcall"):
-            if fns != [int(direct_va)]:
-                return None, "direct draft raw Fn target mismatch"
-        elif fns:
-            return None, "direct draft unexpected raw Fn call"
+        # The recorder replaces the targets on both sides, so their bodies
+        # never run and their own shape/callee demands are not the question. The
+        # draft's rendered calls must still name the admitted targets only.
+        raw_targets = sorted(target for target, spec in direct_by_target.items()
+                             if spec["kind"] in ("cdecl", "stdcall"))
+        if fns != raw_targets:
+            return None, "direct draft raw Fn target mismatch"
     for target in ([] if direct_va else fns):
         shape = A.guest_self_shape(target)
         if shape is None:

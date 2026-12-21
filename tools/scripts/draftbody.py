@@ -1117,7 +1117,7 @@ def draft(va, cap=None):
     if not insns:
         raise SystemExit(f"[draftbody] {va:#010x} does not decode")
     d.raw_abi = A.guest_abi(va)
-    # A function-table row can stop at a call Ghidra thinks never returns.  When the CFG
+    # The legacy census can stop a function at a call believed never to return.  When the CFG
     # walk proved an epilogue past the recorded size, adopt that extent only if the
     # reachable instruction map matches a straight decode of those exact bytes and the
     # extended body really ends in an epilogue.  Int3/__break and unresolved tails have no
@@ -1184,7 +1184,7 @@ def draft(va, cap=None):
     d.insns = insns
     d.addr_map = {insn.address: insn for insn in insns}
     d.local_pushes = leading_local_pushes(insns)
-    # Ghidra ends a body at a call it believes cannot return, so the recorded size can stop
+    # The legacy census ends a body at a call it believes cannot return, so the recorded size can stop
     # before the epilogue: `0x00352710` is `vector<T>::_Xlength()`, 101 B that finish on the
     # call into the C++ raise wrapper. The words it pops and the ECX it takes are past
     # `va + size`, so the ABI is not in the bytes and no draft may claim one.

@@ -341,7 +341,8 @@ def thunk_evidence(spec, ev, table):
         f"`(slot, displacement)` pairs).",
         "",
         f"**Listing** (`python tools/scripts/decomp.py fetch {spec['va']:#010x}`, blob",
-        f"`02_ghidra/decomp/FUN_{spec['va']:08x}.{{asm.txt,c,meta.txt}}`, `size={spec['size']}`):",
+        f"`{cycle.listing_path(spec['va']).relative_to(cycle.ROOT).as_posix()}` (Kuna; legacy "
+        f"blobs under `source_code/02_ghidra/decomp/` are read-only evidence), `size={spec['size']}`):",
         "",
         "```",
         *[f"{insn.address:08X}  {insn.bytes.hex(' '):<17} {insn.mnemonic.upper():<6} "

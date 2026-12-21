@@ -14,7 +14,7 @@ Breaking these rules is a defect, even when the code "works".
 ## 2. Evidence-based
 
 - Every claim about the behaviour of the game needs evidence:
-  - an address/function in `Default.xbe` (VA) with a Ghidra/REA listing, or
+  - an address/function in `Default.xbe` (VA) with a Kuna/REA listing, or
   - a format structure confirmed by the bytes of a file (offset + hexdump).
 - The reference format is `EV-XXXX` (the registry is `source_code/00_index/EVIDENCE.md`).
 - Guessing from symptoms is forbidden. A hypothesis is allowed only with an explicit
@@ -51,7 +51,7 @@ Breaking these rules is a defect, even when the code "works".
   both fit, `ctx_batch` replaces `fastsh-run_batch`. `ctx_doctor` reports the install state
   and `ctx_stats` the bytes kept out. A session started before the plugin was added has no
   `ctx_*` tools: use fastsh and say so rather than pretending the rule was followed.
-- Ghidra 12.2 (`D:\PortableApps\ghidra_12.2_PUBLIC`) + REA MCP is the main reverse-engineering tool.
+- Kuna (`~/.local/bin/kuna.exe`, raw-image workflow in `tools/scripts/kuna_decomp.py`) + REA MCP is the main reverse-engineering tool.
 - Scripts: `tools/scripts/` holds the reusable ones (with `--help`). `tools/scratch/` is a local,
   git-ignored area for one-offs and may be empty; nothing in the repository depends on it.
 - `tools/scripts/cycle.py` is the front end for the §7 loop: `next` (which function), `scaffold`
@@ -202,6 +202,16 @@ Breaking these rules is a defect, even when the code "works".
   more lanes. The measurement is cheap: 5.1 s over the whole pool, 3.4 s with `--workers 8`.
   Re-run it after a large wave before assuming the tail is still unreachable; `--write` puts the
   tables in `assets/logs/tailfold.md`.
+- `draftwave.py` is the batch lander on top of `draftbody.py` and the Effect-family stand: `plan`
+  re-drafts the ready queue, refuses bodies whose calling convention `draftbody` cannot model
+  (including ECX/EDX read after a call before assignment), and writes
+  `assets/logs/accel/draftwave/plan.json`; `apply [--from-plan FILE] [--limit N]` scaffolds the
+  accepted rows, places them through `accel.place_effect_rows`, rolls back any member the diff
+  names, records it under `dropped` in `state.json` so it is not retried blindly, measures the
+  full stand and books the survivors (dossiers, `EVIDENCE.md`, `TODO.md`, progress and README
+  figures); `finish` books survivors already in the tree. A rollback still exits non-zero because
+  the chunk needs a human look, even when the survivors were booked. `lane_drafts.py` is obsolete
+  and kept only for the history in `recomp_pipeline.md`.
 - `draftbody.py <VA>` writes one body as C++ from the bytes alone: registers and frame slots as
   typed locals, `guest::ref<T>` for every guest access, the call adapter of each callee read from
   that callee's own epilogue (`guest_thiscallN` for an ECX call, a `__cdecl` cast for a stack

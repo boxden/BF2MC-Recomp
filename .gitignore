@@ -21,11 +21,6 @@
 # tool working data
 /tools/scratch/
 /tools/.tools/
-/tools/ghidra/project/
-/tools/ghidra/*.gpr
-/tools/ghidra/*.rep/
-*.gpr
-*.rep
 *.lock
 
 # editor / os

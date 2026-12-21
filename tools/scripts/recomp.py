@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Code half of the recomp cycle (EV-0245).
 
-`new` asks Ghidra for a function blob (decomp.py fetch), then writes a C++
+`new` asks Kuna for a function blob (decomp.py fetch), then writes a C++
 skeleton in src/recomp/functions/ that embeds the original machine code byte
 for byte and pins it with compile-time asserts. The translation itself is then
 written under the `RC-MANIFEST` line, next to the bytes it must reproduce.
@@ -9,7 +9,7 @@ written under the `RC-MANIFEST` line, next to the bytes it must reproduce.
 `check` is the gate that ties sources to the image:
   1. every embedded kOrigNN array equals game/Default.xbe at its VA, byte for byte
      (SHA-256 of both sides must match);
-  2. sizeof(array) == declared size == Ghidra body size (functions_sp.csv);
+  2. sizeof(array) == declared size == inventory body size (functions_sp.csv);
   3. recorded CRC-32 in the assert equals the CRC-32 of the bytes;
   4. reconstructed ranges never overlap;
   5. the EV reference exists in source_code/00_index/EVIDENCE.md.
@@ -47,10 +47,10 @@ STALE_WATCH = (
 )
 # Filesystem clocks are coarse; a source written in the same second as the link is not stale.
 STALE_SLACK = 1.0
-DECOMP_DIR = ROOT / "source_code" / "02_ghidra" / "decomp"
 XBE = ROOT / "game" / "Default.xbe"
 EVIDENCE = ROOT / "source_code" / "00_index" / "EVIDENCE.md"
-FUNCS_CSV = ROOT / "source_code" / "02_ghidra" / "ghidra_raw" / "functions_sp.csv"
+# Legacy inventory (Ghidra export) kept as read-only evidence; Kuna has no equivalent CSV.
+LEGACY_FUNCS_CSV = ROOT / "source_code" / "02_ghidra" / "ghidra_raw" / "functions_sp.csv"
 
 sys.path.insert(0, str(ROOT / "tools" / "scripts"))
 
@@ -100,11 +100,11 @@ def image_bytes(va: int, size: int) -> bytes:
     return xbe.read_va(va, size)
 
 
-def ghidra_sizes() -> dict:
+def inventory_sizes() -> dict:
     sizes = {}
-    if not FUNCS_CSV.exists():
+    if not LEGACY_FUNCS_CSV.exists():
         return sizes
-    with open(FUNCS_CSV, encoding="utf-8") as f:
+    with open(LEGACY_FUNCS_CSV, encoding="utf-8") as f:
         next(f, None)
         for line in f:
             parts = line.strip().split(",")
@@ -169,7 +169,7 @@ def cmd_check(args) -> int:
         print(f"no reconstructions in {FUNC_DIR}")
         return 1
     evidence = EVIDENCE.read_text(encoding="utf-8")
-    sizes = ghidra_sizes()
+    sizes = inventory_sizes()
 
     failures = []
     seen = []
@@ -207,9 +207,9 @@ def cmd_check(args) -> int:
                     f"{info['name']}: assert CRC 0x{(info['assert_crc'] or 0):08x} "
                     f"!= actual 0x{expected_crc:08x}")
         if va in sizes and sizes[va] != size:
-            # Ghidra's functions_sp.csv counts instruction addresses; the byte
+            # The legacy functions_sp.csv counts instruction addresses; the byte
             # record covers the full span and may include alignment padding.
-            print(f"NOTE  {info['name']}: Ghidra counts {sizes[va]} addresses in a "
+            print(f"NOTE  {info['name']}: legacy inventory counts {sizes[va]} addresses in a "
                   f"{size}-byte span (alignment padding)")
         if info["ev"] not in evidence:
             failures.append(f"{info['name']}: {info['ev']} missing from EVIDENCE.md")
@@ -296,26 +296,37 @@ def cmd_list(args) -> int:
 
 
 def fetch_blob(va: int, blob_name: str | None) -> dict:
-    cached = next((p for p in sorted(DECOMP_DIR.glob("*.meta.txt"))
-                   if f"entry=0x{va:08x}" in p.read_text(encoding="utf-8")), None)
-    if cached is None:
+    def locate():
+        found = cycle._locate_blob(va)
+        return found[0] / f"{found[1]}.meta.txt" if found else None
+
+    meta_path = locate()
+    if meta_path is None:
         rc = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "scripts" / "decomp.py"),
              "fetch", f"0x{va:08x}"], cwd=ROOT).returncode
         if rc != 0:
             raise SystemExit("decomp.py fetch failed")
-        cached = next((p for p in sorted(DECOMP_DIR.glob("*.meta.txt"))
-                       if f"entry=0x{va:08x}" in p.read_text(encoding="utf-8")), None)
-    meta_path = cached
+        meta_path = locate()
     if meta_path is None:
         raise SystemExit(f"no blob for {va:#x}")
     meta = dict(line.split("=", 1)
                 for line in meta_path.read_text(encoding="utf-8").splitlines() if "=" in line)
     if blob_name and meta_path.stem != f"{blob_name}.meta":
+        # The legacy tree is read-only evidence; a requested rename lands in the Kuna tree.
         stem = meta_path.name[:-len(".meta.txt")]
+        source_dir = meta_path.parent
         for suffix in (".c", ".asm.txt", ".meta.txt"):
-            (DECOMP_DIR / f"{stem}{suffix}").replace(DECOMP_DIR / f"{blob_name}{suffix}")
-        meta_path = DECOMP_DIR / f"{blob_name}.meta.txt"
+            src = source_dir / f"{stem}{suffix}"
+            dst = cycle.DECOMP_DIR / f"{blob_name}{suffix}"
+            if src.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                data = src.read_bytes()
+                if suffix == ".meta.txt":
+                    data = re.sub(rb"(?m)^name=.*$", f"name={blob_name}".encode("utf-8"), data)
+                dst.write_bytes(data)
+        meta_path = cycle.DECOMP_DIR / f"{blob_name}.meta.txt"
+        meta["name"] = blob_name
     meta["blob"] = meta_path
     return meta
 
@@ -342,7 +353,7 @@ def cmd_new(args) -> int:
     meta = fetch_blob(va, args.blob)
     data = bytes(int(t, 16) for t in meta["bytes"].split())
     size = len(data)
-    ghidra_name = meta["name"]
+    kuna_name = meta["name"]
     cs = crc32(data)
     arr = "kOrig" + args.name.replace("RCF_", "").replace("_", "")
     # The declaration and the `extern kInfo` live in `functions/<sub>.h`; include it whenever it
@@ -357,12 +368,12 @@ def cmd_new(args) -> int:
     blob_path = Path(meta["blob"])
     decomp_stem = blob_path.with_name(blob_path.name[:-len(".meta.txt")]) \
         if blob_path.name.endswith(".meta.txt") else blob_path.with_suffix("")
-    text = f"""// {args.name} — recompiled guest function {va:#010x} ({args.ev}).
-// Ghidra: {ghidra_name}, size {size} B, section from source_code/02_ghidra/ghidra_raw.
+    text = f"""// {args.name} — recompiled guest function {va:#010x}, {size} B ({args.ev}).
+// Kuna: {kuna_name} @ {va:#010x}; legacy census section is source_code/02_ghidra/ghidra_raw.
 // Decompilation: {decomp_stem.relative_to(ROOT) if decomp_stem.is_relative_to(ROOT) else decomp_stem}.c
 //                {decomp_stem.relative_to(ROOT) if decomp_stem.is_relative_to(ROOT) else decomp_stem}.asm.txt
 //
-// The array below is the original machine code of {ghidra_name}, byte for byte
+// The array below is the original machine code of {kuna_name}, byte for byte
 // (EV-0245). It must stay identical to game/Default.xbe: `recomp.py check`
 // compares it with the image and the static_asserts refuse a drifted build.
 {includes}
@@ -376,7 +387,7 @@ static_assert(rc::crc32({arr}, sizeof {arr}) == 0x{cs:08x}u,
               "original bytes drifted from game/Default.xbe");
 
 // RC-MANIFEST: name={args.name} va={va:#010x} size={size} ev={args.ev}
-// TODO(translate): 1:1 translation of {ghidra_name}. Every read of guest memory
+// TODO(translate): 1:1 translation of {kuna_name}. Every read of guest memory
 // must go through guest::ref/guest::ptr with the same 32-bit VA the original
 // uses; arithmetic must keep the original width and signedness.
 
@@ -387,7 +398,7 @@ static_assert(rc::crc32({arr}, sizeof {arr}) == 0x{cs:08x}u,
         print(f"exists: {out} (use --force)", file=sys.stderr)
         return 1
     out.write_text(text, encoding="utf-8")
-    print(f"wrote {out.relative_to(ROOT)}: {ghidra_name} {va:#010x} {size} B "
+    print(f"wrote {out.relative_to(ROOT)}: {kuna_name} {va:#010x} {size} B "
           f"crc=0x{cs:08x} sha256={hashlib.sha256(data).hexdigest()[:16]}…")
     return 0
 

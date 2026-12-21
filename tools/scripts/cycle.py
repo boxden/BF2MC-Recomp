@@ -76,7 +76,9 @@ XBE = ROOT / "game" / "Default.xbe"
 _XBE_IMAGES = {}
 PROGRESS_JSON = ROOT / "source_code" / "06_recomp" / "progress.json"
 EVIDENCE = ROOT / "source_code" / "00_index" / "EVIDENCE.md"
-DECOMP_DIR = ROOT / "source_code" / "02_ghidra" / "decomp"
+DECOMP_DIR = ROOT / "source_code" / "07_kuna" / "decomp"
+LEGACY_DECOMP_DIR = ROOT / "source_code" / "02_ghidra" / "decomp"
+DECOMP_DIRS = (DECOMP_DIR, LEGACY_DECOMP_DIR)
 # One build tree per gate. Two `cmake --build` runs on the same tree interleave MSBuild over
 # shared intermediates and the loser fails with a lock (MSB6003), which is the sort of red that
 # costs a rollback for nothing; the same lock is why a `/fleet` wave and the parent could not
@@ -173,6 +175,8 @@ def _submit(pool, name: str, fn, *args, **kwargs):
 
 
 def run(cmd, **kwargs):
+    kwargs.setdefault("encoding", "utf-8")
+    kwargs.setdefault("errors", "replace")
     return subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True, **kwargs)
 
 
@@ -499,7 +503,7 @@ def _vctip_pids():
     try:
         proc = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq vctip.exe", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=15)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     except (OSError, subprocess.SubprocessError):
         return set()
     pids = set()
@@ -682,7 +686,7 @@ def _decoder():
 def epilogue_missing(raw: bytes, va: int):
     """True when the recorded body has no `ret` and does not end on a transfer, else False/None.
 
-    Ghidra ends a function at a `call` it believes cannot return, so such a body stops at a
+    The legacy census ends a function at a `call` it believes cannot return, so such a body stops at a
     call with no epilogue of its own: `0x00352710` is `std::vector<T>::_Xlength()` -- 101 B
     that finish on `e8 d5 89 e2 ff` = `call 0x0017B14A`, the C++ raise wrapper whose own last
     instruction reaches `RaiseException` at `0x00011B6C`. The real function continues past
@@ -735,7 +739,8 @@ def cmd_next(args) -> int:
     done = set(translations())
     rows = read_csv(FUNCS_CSV)
     if not rows:
-        print(f"cycle: {rel(FUNCS_CSV)} is missing (run tools/scripts/maps.py)", file=sys.stderr)
+        print(f"cycle: {rel(FUNCS_CSV)} is missing (legacy census is read-only evidence; "
+          "restore it from git)", file=sys.stderr)
         return 2
     reached = {}
     if args.reached:
@@ -810,57 +815,90 @@ LISTING_RE = re.compile(r"^(?P<addr>[0-9a-fA-F]{8})\s+(?P<bytes>[0-9a-fA-F]+)\s+
 
 
 _BLOB_CACHE = {}
-_DECOMP_INDEX = {"token": None, "stems": {}}
+_DECOMP_INDEX = {}
 
 
-def _decomp_token():
+def _decomp_token(path: Path):
     """The directory's mtime: the key that makes the listing index self-invalidating."""
     try:
-        return DECOMP_DIR.stat().st_mtime_ns
+        return path.stat().st_mtime_ns
     except OSError:
         return None
 
 
-def _decomp_stems():
-    """`entry=0x...` -> blob stem for the whole directory, built once per directory state.
+def _decomp_tokens():
+    return tuple(_decomp_token(path) for path in DECOMP_DIRS)
+
+
+def _decomp_stems(path: Path, token):
+    """`entry=0x...` -> blob stem for one blob directory, built once per directory state.
 
     Looking the entry up per VA made a 1254-function sweep read every `.meta.txt` 1254 times,
     which is where 4.5 s of `accel.py preflight` went. A `decomp.py fetch` adds a file, so the
     directory mtime changes and the next call rebuilds the index; nothing else invalidates it.
     """
+    hit = _DECOMP_INDEX.get(path)
+    if hit is not None and hit[0] == token:
+        return hit[1]
     stems = {}
-    for path in DECOMP_DIR.glob("*.meta.txt"):
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for entry in re.finditer(r"entry=0x([0-9a-fA-F]+)", text):
-            stems.setdefault(int(entry.group(1), 16), path.name[:-len(".meta.txt")])
+    if path.is_dir():
+        for meta in path.glob("*.meta.txt"):
+            try:
+                text = meta.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for entry in re.finditer(r"entry=0x([0-9a-fA-F]+)", text):
+                stems.setdefault(int(entry.group(1), 16), meta.name[:-len(".meta.txt")])
+    _DECOMP_INDEX[path] = (token, stems)
     return stems
 
 
-def blob_stem(va: int):
-    """The blob stem for a VA. Not every blob is named `FUN_<va>`: a mangled Ghidra name is
-    sanitised (`__0exception__QAE_XZ`), so the entry is looked up in the `.meta.txt` files."""
-    token = _decomp_token()
+def _locate_blob(va: int):
+    """(directory, stem) that owns the blob for `va`, primary Kuna tree first."""
+    tokens = _decomp_tokens()
     hit = _BLOB_CACHE.get(va)
-    if hit is not None and hit[0] == token:
+    if hit is not None and hit[0] == tokens:
         return hit[1]
-    direct = DECOMP_DIR / f"FUN_{va:08x}.meta.txt"
-    if direct.exists():
-        stem = direct.name[:-len(".meta.txt")]
-    else:
-        if _DECOMP_INDEX["token"] != token:
-            _DECOMP_INDEX["stems"] = _decomp_stems()
-            _DECOMP_INDEX["token"] = token
-        stem = _DECOMP_INDEX["stems"].get(va)
-    _BLOB_CACHE[va] = (token, stem)
-    return stem
+    found = None
+    for path, token in zip(DECOMP_DIRS, tokens):
+        # A directory is searched as a whole before the next one: the primary Kuna tree must
+        # win even when its blob carries a renamed stem and the legacy tree has FUN_<va>.
+        if (path / f"FUN_{va:08x}.meta.txt").exists():
+            found = (path, f"FUN_{va:08x}")
+            break
+        stem = _decomp_stems(path, token).get(va)
+        if stem and (path / f"{stem}.meta.txt").exists():
+            found = (path, stem)
+            break
+    _BLOB_CACHE[va] = (tokens, found)
+    return found
+
+
+def blob_stem(va: int):
+    """The blob stem for a VA. Legacy blobs may carry a mangled Ghidra-derived name
+    (`__0exception__QAE_XZ`), so the entry is looked up in the `.meta.txt` files."""
+    found = _locate_blob(va)
+    return found[1] if found else None
+
+
+def blob_file(va: int, suffix: str) -> Path:
+    """Path of a blob companion file (`suffix` includes the leading dot)."""
+    found = _locate_blob(va)
+    if found:
+        return found[0] / f"{found[1]}{suffix}"
+    return DECOMP_DIR / f"FUN_{va:08x}{suffix}"
 
 
 def listing_path(va: int) -> Path:
-    stem = blob_stem(va)
-    return DECOMP_DIR / f"{stem or f'FUN_{va:08x}'}.asm.txt"
+    return blob_file(va, ".asm.txt")
+
+
+def meta_path(va: int) -> Path:
+    return blob_file(va, ".meta.txt")
+
+
+def listing_ready(va: int) -> bool:
+    return listing_path(va).exists()
 
 
 def compaction(insn: str) -> str:
@@ -884,6 +922,7 @@ def listing_block(va: int):
     path = listing_path(va)
     if not path.exists():
         py("decomp.py", "fetch", f"{va:#010x}")
+        path = listing_path(va)
     if not path.exists():
         return None, None
     entries = []
@@ -965,6 +1004,7 @@ def parse_listing(va: int):
     path = listing_path(va)
     if not path.exists():
         py("decomp.py", "fetch", f"{va:#010x}")
+        path = listing_path(va)
     if not path.exists():
         return []
     rows = []
