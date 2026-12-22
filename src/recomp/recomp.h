@@ -66,6 +66,20 @@ enum class Abi : uint8_t {
   // (the caller pops): EV-0364. The translation takes `(self, a, b)` as `__cdecl` and
   // the stub copies ECX/EDX and pushes the stack word, so the guest caller's own
   // cleanup sees the stack it left.
+  // The MSVC fastcall shape the compiler itself emits for a member with stack
+  // arguments: ECX = this, EDX = first argument, N-1 stack words, callee pops
+  // (`ret 4N`). The translation takes `(self, arg_edx, a1..aN)` as `__cdecl` and the
+  // stub re-pushes ECX, EDX and the N stack words, so the callee's own `ret 4N`
+  // still cleans the guest frame (EV-7065).
+  kFastcall2 = 14,  // ECX + EDX + 2 stack words, `ret 0x8`
+  kFastcall3 = 15,  // `ret 0xC`
+  kFastcall4 = 16,  // `ret 0x10`
+  kFastcall5 = 17,  // `ret 0x14`
+  kFastcall6 = 18,  // `ret 0x18`
+  kFastcall7 = 19,  // `ret 0x1C`
+  kFastcall8 = 20,  // `ret 0x20`
+  kFastcall9 = 21,  // `ret 0x24`
+  kFastcall10 = 22, // `ret 0x28`
 };
 
 // Description of one reconstructed function.

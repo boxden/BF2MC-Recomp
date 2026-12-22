@@ -136,6 +136,15 @@ def classify_abi(raw):
                 model["kind"] = "fastcall1"
             elif pops == 0 and stack_args == 0:
                 model["kind"] = "fastcall0"
+            elif pops and pops >= 2 and stack_args == pops:
+                # MSVC fastcall member: ECX = self, EDX = first argument, `pops` stack
+                # words the callee pops itself (`ret 4N`) -- EV-7065.
+                if pops <= 10:
+                    model["kind"] = "fastcallN"
+                else:
+                    model.update(kind="unsupported",
+                                 reason=f"fastcall pops {pops} words: runtime adapters "
+                                        "cover only 2..10")
             else:
                 model.update(kind="unsupported",
                              reason=f"ECX+EDX hybrid (pops={pops}, stack_args={stack_args}): "
@@ -238,6 +247,8 @@ class Draft:
         self.flag_value = None                     # the 32-bit result the live flags came from
         self.flag_temps: list[str] = []            # locals that snapshot compare/arithmetic operands
         self._flag_seq = 0
+        self.wide_temps: list[str] = []            # locals for the EDX:EAX half of a call result
+        self._wide_seq = 0
         self.flag_size = 4                         # operand width of the live compare (1, 2 or 4)
         self.df = False                            # the direction flag, clear at an entry point
         self.flag = None
@@ -1269,9 +1280,12 @@ def render(d, dr, insn, adapters):
         # are its only writers: it is clear at entry, so the state is always known.
         d.df = mnemonic == "std"
         return
-    if mnemonic in ("leave", "pusha", "popa") or (mnemonic == "lea" and text.startswith("esp,")):
+    if mnemonic in ("leave", "pusha", "popa") or (
+            mnemonic == "lea" and text.startswith("esp,") and text != "esp,[esp]"):
         d.esp = None                               # ESP no longer follows its entry value
         return
+    if mnemonic == "lea" and text == "esp,[esp]":
+        return                                     # 7-byte alignment NOP, ESP is unchanged
     if mnemonic == "push":
         pre_push_esp = d.esp
         if text != "ebp":
@@ -1410,7 +1424,7 @@ def render(d, dr, insn, adapters):
             words = (ops[1].imm & 0xFFFFFFFF) // 4
             if words:
                 d.pushed = d.pushed[:max(len(d.pushed) - words, 0)]
-                if d.argbase is not None and d.argbase > len(d.pushed):
+                if d.argbase is not None and d.argbase >= len(d.pushed):
                     d.argbase = None
             if d.esp is not None:
                 d.esp += words * 4
@@ -2061,6 +2075,8 @@ def branch_out(d, dr, insn, adapters, tag):
         # requirements (EV-0439), keeping the old entry-epilogue fallback for its stack.
         d.words = pops
         d.stack_args = tm.get("stack_args") if kind in ("cdecl", "fastcall1") else need
+        if kind == "fastcallN":
+            d.model = dict(tm)
         if callee_ecx and "ecx" not in d.regs:
             d.ecx_live = True
         if callee_edx:
@@ -2091,6 +2107,25 @@ def branch_out(d, dr, insn, adapters, tag):
                 d.ecx_live = True
                 d.edx_in = True
                 d.stack_args = 1
+        elif kind == "fastcallN":
+            supplies_ecx = callee_ecx and "ecx" in d.regs
+            supplies_edx = callee_edx and "edx" in d.regs
+            if supplies_ecx and supplies_edx:
+                # The wrapper builds both registers the callee reads; the caller-facing
+                # ABI stays the wrapper's own.
+                pass
+            elif supplies_ecx or supplies_edx:
+                d.todo(f"branch to {target:#010x} leaves the body: fastcall target needs "
+                       f"incoming ECX/EDX the wrapper only partly supplies", tag)
+                return
+            else:
+                # A forwarding wrapper takes on the callee's fastcall shape: ECX=self,
+                # EDX=first argument and the same `pops` stack words (EV-7065).
+                d.model = dict(tm)
+                d.words = pops
+                d.ecx_live = True
+                d.edx_in = True
+                d.stack_args = pops
         elif kind == "fastcall0":
             supplies_ecx = callee_ecx and "ecx" in d.regs
             supplies_edx = callee_edx and "edx" in d.regs
@@ -2177,6 +2212,9 @@ def branch_out(d, dr, insn, adapters, tag):
         ecx_arg = "ecx" if (d.ecx_live or "ecx" in d.regs) else "0u"
         edx_arg = "edx" if (d.edx_in or "edx" in d.regs) else "0u"
         d.line(f"return rc::guest_fastcall0({target:#010x}u)({ecx_arg}, {edx_arg});", tag)
+    elif kind == "fastcallN":
+        d.line(f"return rc::guest_fastcall{pops}({target:#010x}u)(ecx, edx"
+               + "".join(f", {a}" for a in args) + ");", tag)
     else:
         alias = f"Fn_{target:08X}"
         conv = "__stdcall" if kind == "stdcall" else "__cdecl"
@@ -2448,31 +2486,198 @@ def sse_single(d, dr, insn, tag):
         d.line(line, tag)
 
 
+KERNEL_SLOT_BASE = 0x003C7F80
+KERNEL_SLOT_COUNT = 127
+# source_code/01_binary/xbe_sp_thunks.txt: the kernel thunk table is 127 dwords at
+# 0x003C7F80; these slots are kernel imports, called with the stdcall convention (the callee
+# pops its stack arguments), like every already-translated slot call in src/recomp/functions.
+
+
+def is_kernel_slot(slot):
+    offset = slot - KERNEL_SLOT_BASE
+    return 0 <= offset < 4 * KERNEL_SLOT_COUNT and offset % 4 == 0
+
+
 def after_call_cleanup(d, insn):
     """How many stack words the body removes itself after a `call [slot]`.
 
     The slot holds an address the image does not name, so the callee's convention is not in
-    the bytes of the call -- it is in what the body does next. `add esp,4n` is the caller
-    cleaning up all `n` words (`__cdecl`); reaching the next call, the epilogue or a `ret`
-    with ESP untouched means the callee removed them itself (`__stdcall`, `ret 4n`). A `pop`
-    of a callee-saved register is indistinguishable from a cleanup pop and a restored ESP
-    (`leave`) hides the answer, so both are refused: `None` is "the bytes do not say".
+    the bytes of the call -- it is in what the body does next. This walks every reachable
+    control-flow path from the instruction after the call and tracks ESP words relative to
+    the instant the slot call returned (with the callee assumed to pop nothing): `push` /
+    `sub esp` lower it, `add esp` / cleanup `pop` raise it, a nested direct call raises it by
+    the words its proven epilogue pops, and a `ret` ends the path. A nested `call [kernel
+    slot]` is stdcall and pops the pending argument words pushed for it; a `push` of a saved
+    register (EBX/ESI/EDI/EBP not already saved on this path) is a save, not an argument.
+    Epilogue restores of the saved registers and EBP are ignored, and a frame restore
+    (`mov esp, ebp` / `leave`) drops whatever is left of the tracked stack. The answer is the
+    single depth every path reaches at `ret`, or None when any path is unknown or the depths
+    disagree. `0` means the callee popped everything; `n` means the body itself cleans `n`
+    words.
     """
-    upcoming = [i for i in d.insns if i.address > insn.address]
-    for step in upcoming[:6]:
+    by_addr = getattr(d, "addr_map", None)
+    if not by_addr:
+        return None
+    start = insn.address + insn.size
+    nxt = by_addr.get(start)
+    if nxt is None:
+        return None
+    save_regs = set(SAVED_REGS) | {"ebp"}
+    # state: (addr, depth, stack, gen); stack entries are (kind, reg, gen) where kind is
+    # "save" (callee-saved register pushed) or "val" (argument/pending word).
+    worklist = [(start, 0, (), 0)]
+    seen = set()
+    results = set()
+    while worklist:
+        addr, depth, stack, gen = worklist.pop()
+        key = (addr, depth, stack, gen)
+        if key in seen:
+            continue
+        seen.add(key)
+        if abs(depth) > 64 or len(stack) > 64:
+            return None
+        step = by_addr.get(addr)
+        if step is None:
+            return None
         mnemonic = step.mnemonic
-        if mnemonic == "add" and step.op_str.replace(" ", "").startswith("esp,"):
-            amount = step.operands[1].imm if len(step.operands) > 1 else None
-            if amount is not None and amount % 4 == 0:
-                return amount // 4
-            return None
-        if mnemonic in ("call", "jmp", "ret"):
-            return 0
-        if mnemonic in ("pop", "leave", "push"):
-            return None
-        if mnemonic.startswith("mov") and step.op_str.replace(" ", "").startswith("esp,"):
-            return None
-    return None
+        op_str = step.op_str.replace(" ", "")
+        if mnemonic == "ret":
+            results.add(depth)
+            continue
+
+        def emit(target, nd=depth, nstack=stack, ngen=gen):
+            if target not in by_addr:
+                return False
+            succs.append((target, nd, nstack, ngen))
+            return True
+
+        succs = []
+        if mnemonic == "jmp":
+            if not step.operands or step.operands[0].type != OP_IMM:
+                return None
+            target = step.operands[0].imm & 0xFFFFFFFF
+            if not emit(target):
+                return None
+        elif mnemonic.startswith("j") or mnemonic.startswith("loop"):
+            if step.operands and step.operands[0].type == OP_IMM:
+                target = step.operands[0].imm & 0xFFFFFFFF
+                if not emit(target):
+                    return None
+            else:
+                return None
+            if not emit(addr + step.size):
+                return None
+        elif mnemonic == "call":
+            ops = step.operands
+            if not ops:
+                return None
+            if ops[0].type == OP_IMM:
+                target = ops[0].imm & 0xFFFFFFFF
+                raw_t = A.guest_abi(target)
+                tm = classify_abi(raw_t) if raw_t is not None else None
+                if tm is None or tm.get("kind") == "unsupported":
+                    return None
+                pops = int(tm.get("pops") or 0)
+                depth += pops
+                # Consume the trailing argument words of this call's run (same generation);
+                # caller-cleaned words stay on the tracked stack under the next run.
+                if pops:
+                    kept = list(stack)
+                    taken = 0
+                    while kept and taken < pops and kept[-1][0] == "val" \
+                            and kept[-1][2] == gen:
+                        kept.pop()
+                        taken += 1
+                    stack = tuple(kept)
+                gen += 1
+                if not emit(addr + step.size):
+                    return None
+            else:
+                # Absolute dword slot: only the kernel thunk table has a proven convention
+                # (stdcall: the callee pops every argument pushed since the last call). A
+                # slot in `.data` has no evidence here and stays unknown.
+                if ops[0].type != OP_MEM or ops[0].mem.base != 0 or ops[0].mem.index != 0:
+                    return None
+                slot = ops[0].mem.disp & 0xFFFFFFFF
+                if not is_kernel_slot(slot):
+                    return None
+                kept = list(stack)
+                taken = 0
+                while kept and kept[-1][0] == "val" and kept[-1][2] == gen:
+                    kept.pop()
+                    taken += 1
+                stack = tuple(kept)
+                depth += taken
+                gen += 1
+                if not emit(addr + step.size):
+                    return None
+        else:
+            if mnemonic == "push":
+                depth -= 1
+                op = step.operands[0] if step.operands else None
+                reg = step.op_str.strip() if op is not None and op.type == OP_REG else None
+                already = any(k == "save" and r == reg for k, r, _ in stack)
+                if reg in save_regs and not already:
+                    stack = stack + (("save", reg, gen),)
+                else:
+                    stack = stack + (("val", "", gen),)
+            elif mnemonic == "pop":
+                reg = op_str
+                if stack:
+                    stack = stack[:-1]
+                    depth += 1
+                elif reg not in save_regs:
+                    depth += 1
+            elif mnemonic in ("leave", "mov") and (
+                    mnemonic == "leave" or op_str == "esp,ebp"):
+                # Frame restore discards whatever post-call words the body left pending.
+                depth += len(stack)
+                stack = ()
+            elif mnemonic == "add" and op_str.startswith("esp,"):
+                if len(step.operands) > 1 and step.operands[1].type == OP_IMM:
+                    amount = step.operands[1].imm
+                    if amount % 4:
+                        return None
+                    words = amount // 4
+                    depth += words
+                    stack = stack[:-words] if words < len(stack) else ()
+                else:
+                    return None
+            elif mnemonic == "sub" and op_str.startswith("esp,"):
+                if len(step.operands) > 1 and step.operands[1].type == OP_IMM:
+                    amount = step.operands[1].imm
+                    if amount % 4:
+                        return None
+                    words = amount // 4
+                    depth -= words
+                    stack = stack + (("val", "", gen),) * words
+                else:
+                    return None
+            elif mnemonic in ("mov", "lea", "xchg") and op_str.startswith("esp,"):
+                return None
+            elif mnemonic in ("pusha", "pushad", "popa", "popad", "pushfd", "pushf",
+                              "popfd", "popf", "enter", "bound", "hlt", "ud2", "int3"):
+                return None
+            if mnemonic in ("jmp", "ret"):
+                continue
+            if not emit(addr + step.size):
+                return None
+        for target, nd, nstack, ngen in succs:
+            worklist.append((target, nd, nstack, ngen))
+    if len(results) != 1:
+        return None
+    return next(iter(results))
+
+
+def call_result(d, expr, tag):
+    """Assign an x86 EDX:EAX call result and expose both halves to the body."""
+    d._wide_seq += 1
+    name = f"call_res_{d._wide_seq}"
+    d.wide_temps.append(name)
+    d.regs.update(("eax", "edx"))
+    d.line(f"{name} = {expr};", tag)
+    d.line(f"eax = static_cast<uint32_t>({name});", tag)
+    d.line(f"edx = static_cast<uint32_t>({name} >> 32);", tag)
 
 
 def slot_call(d, dr, insn, tag):
@@ -2484,17 +2689,20 @@ def slot_call(d, dr, insn, tag):
     dword on both sides, so the target never has to be known (AGENTS.md §7.2).
     """
     slot = insn.operands[0].mem.disp & 0xFFFFFFFF
-    if None in d.pushed:
+    start = d.argbase if d.argbase is not None else len(d.pushed)
+    if None in d.pushed[start:]:
         d.todo(f"call [{slot:#010x}] at {tag}: a pushed word is not modelled", tag)
-        d.pushed.clear()
+        del d.pushed[start:]
+        d.argbase = None
         d.esp = None
         return
-    args = list(reversed(d.pushed))
-    d.pushed.clear()
+    args = list(reversed(d.pushed[start:]))
     removed = after_call_cleanup(d, insn)
     if removed is None:
         d.todo(f"call [{slot:#010x}] at {tag}: the body's cleanup does not say who pops the "
                f"{len(args)} word(s)", tag)
+        del d.pushed[start:]
+        d.argbase = None
         d.esp = None
         return
     if removed == len(args):
@@ -2504,23 +2712,29 @@ def slot_call(d, dr, insn, tag):
     else:
         d.todo(f"call [{slot:#010x}] at {tag}: the cleanup removes {removed} of the "
                f"{len(args)} word(s) this body pushed", tag)
+        del d.pushed[start:]
+        d.argbase = None
         d.esp = None
         return
-    if d.esp is not None:
-        d.esp += 4 * pops
+    if pops == 0:
+        # The words stay on the guest stack until the body's own `add esp` / `pop` removes
+        # them, exactly like a `__cdecl` direct call.
+        pass
+    else:
+        del d.pushed[start:]
+        d.argbase = None
+        if d.esp is not None:
+            d.esp += 4 * pops
     alias = f"Fn_slot_{slot:08X}"
     arg_types = ", ".join(["uint32_t"] * len(args)) if args else "void"
-    declaration = (f"using {alias} = uint32_t("
+    declaration = (f"using {alias} = uint64_t("
                    f"{'__stdcall' if pops else '__cdecl'}*)({arg_types});")
     if declaration not in d.aliases:
         d.aliases.append(declaration)
     cast = (f"reinterpret_cast<{alias}>("
             f"static_cast<uintptr_t>(guest::ref<uint32_t>(0x{slot:08X}u)))")
-    d.regs.add("eax")
-    if args:
-        d.line(f"eax = {cast}({', '.join(args)});", tag)
-    else:
-        d.line(f"eax = {cast}();", tag)
+    call_expr = f"{cast}({', '.join(args)})" if args else f"{cast}()"
+    call_result(d, call_expr, tag)
 
 
 def materialize_homeslot(d, tag):
@@ -2644,10 +2858,14 @@ def call(d, dr, insn, adapters, tag):
                        f"this body pushed {len(run)} -- push depth unreconciled", tag)
                 return
             args = list(reversed(run[-need:])) if need else []
-        else:  # thiscallN / stdcall: the callee pops the top `pops` words itself
+        else:  # thiscallN / stdcall / fastcallN: the callee pops the top `pops` words itself
             if pops > 10 and kind == "thiscallN":
                 d.todo(f"call {target:#010x} at {tag}: thiscall pops {pops} words, runtime "
                        f"adapters cover only 0..10", tag)
+                return
+            if pops > 10 and kind == "fastcallN":
+                d.todo(f"call {target:#010x} at {tag}: fastcall pops {pops} words, runtime "
+                       f"adapters cover only 2..10", tag)
                 return
             all_args = list(reversed(run))
             del d.pushed[start:]
@@ -2684,8 +2902,8 @@ def call(d, dr, insn, adapters, tag):
         "target": target, "kind": kind, "pops": pops,
         "arg_words": len(args) if kind not in ("thiscall0", "fastcall0") else 0,
         "arg_exprs": list(args) if kind not in ("thiscall0", "fastcall0") else [],
-        "ecx": kind in ("thiscall0", "thiscallN", "fastcall0", "fastcall1"),
-        "edx": kind in ("fastcall0", "fastcall1"),
+        "ecx": kind in ("thiscall0", "thiscallN", "fastcall0", "fastcall1", "fastcallN"),
+        "edx": kind in ("fastcall0", "fastcall1", "fastcallN"),
     })
     if kind == "thiscall0":
         if not (d.ecx_live or "ecx" in d.regs):
@@ -2717,6 +2935,15 @@ def call(d, dr, insn, adapters, tag):
         d.regs.add("eax")
         d.line(f"eax = rc::guest_fastcall0({target:#010x}u)({ecx_arg}, {edx_arg});", tag)
         return
+    if kind == "fastcallN":
+        if not (d.ecx_live or "ecx" in d.regs) or not (d.edx_in or "edx" in d.regs):
+            d.todo(f"call {target:#010x} at {tag}: fastcall{pops} callee needs ECX and EDX, "
+                   f"this body does not define both", tag)
+            return
+        d.regs.add("eax")
+        d.line(f"eax = rc::guest_fastcall{pops}({target:#010x}u)(ecx, edx"
+               + "".join(f", {a}" for a in args) + ");", tag)
+        return
     if kind == "thiscallN":
         if not (d.ecx_live or "ecx" in d.regs):
             d.todo(f"call {target:#010x} at {tag}: thiscall callee needs ECX, this body "
@@ -2734,12 +2961,12 @@ def call(d, dr, insn, adapters, tag):
     # in `ret n` is `__stdcall`, and casting it `__cdecl` pops the same dword twice.
     conv = "__stdcall" if pops else "__cdecl"
     words = ", ".join(["uint32_t"] * len(args)) if args else "void"
-    declaration = f"using {alias} = uint32_t({conv}*)({words});"
+    declaration = f"using {alias} = uint64_t({conv}*)({words});"
     if declaration not in d.aliases:      # one alias covers every call to the same callee
         d.aliases.append(declaration)
     cast = f"reinterpret_cast<{alias}>(static_cast<uintptr_t>({target:#010x}u))"
-    d.regs.add("eax")
-    d.line(f"eax = {cast}({call_args});" if args else f"eax = {cast}();", tag)
+    call_expr = f"{cast}({call_args})" if args else f"{cast}()"
+    call_result(d, call_expr, tag)
 
 
 def abi_line(d):
@@ -2764,6 +2991,10 @@ def abi_line(d):
                     "1 stack word (caller cleans)")
         if kind == "fastcall0":
             return "// ABI: kFastcall0 -- bare `ret`, ECX=self, EDX=arg, no stack word"
+        if kind == "fastcallN":
+            pops = model.get("pops") or 0
+            return (f"// ABI: kFastcall{pops} -- `ret {pops * 4}`, ECX=self, EDX=arg, "
+                    f"{pops} stack word(s) (callee cleans)")
     if d.words is None:
         return "// ABI: unresolved -- the epilogue does not reach one `ret n` (AGENTS.md §7.4)"
     if d.words and d.ecx_live:
@@ -2790,7 +3021,7 @@ def convention(d):
     # kFastcall1 is the exception: ECX is `self`, EDX is the first argument and the one
     # stack word is the third parameter, so its translation is plain `__cdecl(self, a, b)`
     # (`recomp.h`, `PatchTarget::kFastcall1`, `Fastcall1Entry`).
-    if d.model is not None and d.model["kind"] == "fastcall1":
+    if d.model is not None and d.model["kind"] in ("fastcall1", "fastcallN"):
         return "__cdecl"
     if d.model is not None and d.model["kind"] == "fastcall0":
         return "__fastcall"
@@ -2834,7 +3065,7 @@ def render_file(d):
             arity = 1                       # the single stack word is arg1
         elif kind == "fastcall0":
             arity = 0
-        elif kind in ("thiscallN", "stdcall"):
+        elif kind in ("thiscallN", "stdcall", "fastcallN"):
             arity = model.get("pops") or 0
         elif kind == "cdecl":
             arity = model.get("stack_args") or 0
@@ -2907,6 +3138,8 @@ def render_file(d):
         out.append(f"    uint32_t {name} = 0u;")
     for name in d.flag_temps:
         out.append(f"    uint32_t {name} = 0u;")
+    for name in d.wide_temps:
+        out.append(f"    uint64_t {name} = 0;")
     for name in sorted(d.f32):
         out.append(f"    float {name} = 0.0f;")
     for disp in sorted(d.frame, reverse=True):

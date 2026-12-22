@@ -60,6 +60,35 @@ using Fastcall1Entry = uint32_t(__cdecl*)(uint32_t self, uint32_t a, uint32_t b)
 // `(self, a)`.
 using Fastcall0Entry = uint32_t(__cdecl*)(uint32_t self, uint32_t a);
 
+// Guest MSVC fastcall member: `ECX = self`, `EDX = arg_edx`, `N` stack words the callee
+// pops itself (`ret 4N`). Called as `(self, arg_edx, a1..aN)` from a `__cdecl` caller;
+// the stub re-pushes the stack words so the guest sees its usual frame and lets the
+// guest's own `ret 4N` drop them (EV-7065).
+using Fastcall2Entry = uint32_t(__cdecl*)(uint32_t self, uint32_t arg_edx, uint32_t a1,
+                                          uint32_t a2);
+using Fastcall3Entry = uint32_t(__cdecl*)(uint32_t self, uint32_t arg_edx, uint32_t a1,
+                                          uint32_t a2, uint32_t a3);
+using Fastcall4Entry = uint32_t(__cdecl*)(uint32_t self, uint32_t arg_edx, uint32_t a1,
+                                          uint32_t a2, uint32_t a3, uint32_t a4);
+using Fastcall5Entry = uint32_t(__cdecl*)(uint32_t self, uint32_t arg_edx, uint32_t a1,
+                                          uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
+using Fastcall6Entry = uint32_t(__cdecl*)(uint32_t self, uint32_t arg_edx, uint32_t a1,
+                                          uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5,
+                                          uint32_t a6);
+using Fastcall7Entry = uint32_t(__cdecl*)(uint32_t self, uint32_t arg_edx, uint32_t a1,
+                                          uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5,
+                                          uint32_t a6, uint32_t a7);
+using Fastcall8Entry = uint32_t(__cdecl*)(uint32_t self, uint32_t arg_edx, uint32_t a1,
+                                          uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5,
+                                          uint32_t a6, uint32_t a7, uint32_t a8);
+using Fastcall9Entry = uint32_t(__cdecl*)(uint32_t self, uint32_t arg_edx, uint32_t a1,
+                                          uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5,
+                                          uint32_t a6, uint32_t a7, uint32_t a8, uint32_t a9);
+using Fastcall10Entry = uint32_t(__cdecl*)(uint32_t self, uint32_t arg_edx, uint32_t a1,
+                                           uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5,
+                                           uint32_t a6, uint32_t a7, uint32_t a8, uint32_t a9,
+                                           uint32_t a10);
+
 Thiscall0Entry guest_thiscall0(uint32_t va);
 Thiscall1Entry guest_thiscall1(uint32_t va);
 Thiscall2Entry guest_thiscall2(uint32_t va);
@@ -73,5 +102,14 @@ Thiscall9Entry guest_thiscall9(uint32_t va);
 Thiscall10Entry guest_thiscall10(uint32_t va);
 Fastcall0Entry guest_fastcall0(uint32_t va);
 Fastcall1Entry guest_fastcall1(uint32_t va);
+Fastcall2Entry guest_fastcall2(uint32_t va);
+Fastcall3Entry guest_fastcall3(uint32_t va);
+Fastcall4Entry guest_fastcall4(uint32_t va);
+Fastcall5Entry guest_fastcall5(uint32_t va);
+Fastcall6Entry guest_fastcall6(uint32_t va);
+Fastcall7Entry guest_fastcall7(uint32_t va);
+Fastcall8Entry guest_fastcall8(uint32_t va);
+Fastcall9Entry guest_fastcall9(uint32_t va);
+Fastcall10Entry guest_fastcall10(uint32_t va);
 
 }  // namespace rc

@@ -88,6 +88,14 @@ def insert_labels(cleaned):
         out.append(f"    L_{targets[ti]:08X}: ;")
         ti += 1
     return out
+FLOAT_DECL_RE = re.compile(
+    r"^(?:float xmm\d+ = 0\.0f;"
+    r"|union \{ uint32_t u; float f; \} v_[0-9A-Fa-f]+ = \{\};)$")
+FLOAT_SAFE_RE = re.compile(
+    r"^(?:xmm\d+ = 0\.0f;"
+    r"|guest::ref<float>\([^;]+\) = xmm\d+;"
+    r"|v_[0-9A-Fa-f]+\.f = xmm\d+;"
+    r"|[A-Za-z_][A-Za-z0-9_]* = v_[0-9A-Fa-f]+\.u;)$")
 def body_lines(member, draft):
     """Body lines (no signature) from a zero-TODO draft, or (None, why)."""
     rendered = D.render_file(draft)
@@ -118,10 +126,25 @@ def body_lines(member, draft):
     text = "\n".join(cleaned)
     if "frame_block" in text or "RCF_Crt_Malloc" in text:
         return None, "frame block guest malloc"
-    if re.search(r"\bxmm\d", text):
-        return None, "xmm state"
-    if "float " in text:
-        return None, "float locals"
+    for line in cleaned:
+        code = re.sub(r"\s*//.*$", "", line).strip()
+        if "xmm" in code or "float " in code:
+            if not (FLOAT_DECL_RE.match(code) or FLOAT_SAFE_RE.match(code)):
+                return None, "unsupported float state"
+    written = set()
+    for line in cleaned:
+        code = re.sub(r"\s*//.*$", "", line).strip()
+        if not code or code.startswith(("uint32_t ", "int32_t ", "uint16_t ",
+                                       "int16_t ", "uint8_t ", "int8_t ",
+                                       "float ", "double ", "union ", "struct ")):
+            continue
+        m = re.match(r"^(v_[0-9A-Fa-f]+)(?:\.[A-Za-z]+)?\s*=(?!=)", code)
+        if m:
+            written.add(m.group(1))
+            code = code[m.end():]
+        for name in re.findall(r"\bv_[0-9A-Fa-f]+\b", code):
+            if name not in written:
+                return None, "reads uninitialized frame slot"
     if "goto" in text and not re.search(r"^\s*L_[0-9A-F]+:", text, re.M):
         return None, "goto without label"
     return cleaned, ""
@@ -151,11 +174,12 @@ def refusal(member, known):
         if direct_va else [])
     direct_target_set = {int(spec["target"]) for spec in direct_specs}
     if direct_va:
-        # A translated target is entered by the patch layer before the recorder can swap its
-        # entry bytes; only an untranslated target is stepped over on both sides.
+        # A translated target stays callable: DirectCallScope's CodeSwap writes the recorder
+        # jump over the 5-byte entry on both passes and restores the patch-layer jump on exit,
+        # so the target body (original or translated) never runs. EV-6418.
         for target in sorted(direct_target_set):
-            if target in known:
-                return f"direct target {target:#010x} is translated"
+            if target < 0x10000 or target >= 0x20000000:
+                return f"direct target {target:#010x} is outside the image"
     # The stand compares EAX under the member mask, so the return of a
     # call must be decided inside the callee. When the body's last action
     # before `ret` is a call to a callee that never writes EAX
@@ -326,7 +350,11 @@ def refusal(member, known):
                         return f"callee divides at {cur:#010x}"
                     if insn.mnemonic in ("int", "into", "sysenter", "syscall"):
                         return f"callee traps at {cur:#010x}"
-                    if "xmm" in insn.op_str or insn.mnemonic.startswith("movss"):
+                    # Direct bodies own their float state: draftbody renders the
+                    # `xorps`/`movss` patterns and body_lines accepts only the
+                    # safe ones. A callee still may not touch XMM.
+                    if cur != va and ("xmm" in insn.op_str
+                                      or insn.mnemonic.startswith("movss")):
                         return f"callee uses float state at {cur:#010x}"
                     if insn.mnemonic.startswith("f") and insn.address - cur < len(raw) and raw[insn.address - cur] in range(0xD8, 0xE0):
                         return f"callee uses x87 at {cur:#010x}"

@@ -8,9 +8,9 @@ included in this repository.
 
 <!-- stagebar:start -->
 ```text
-recompiled guest code  █████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   23.0 %  4989 / 21709
+recompiled guest code  ███████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   27.6 %  6000 / 21709
 milestones             █████████████████████████████░░░░░░░░░░░   72.7 %  8 / 11
 ```
 
-Current stage: **M7 Video and system services** — 4989 of the 21709 mapped guest functions are translated and proven byte for byte, documented by 3255 evidence entries (last `EV-6125`).
+Current stage: **M7 Video and system services** — 6000 of the 21709 mapped guest functions are translated and proven byte for byte, documented by 4193 evidence entries (last `EV-7174`).
 <!-- stagebar:end -->

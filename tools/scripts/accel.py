@@ -2566,9 +2566,12 @@ def _jump_table_entries(body_va, body_size, table_va, index_reg, scale, _op_mem)
 
 
 # Packed incoming-register liveness for the general ABI walker.  Each tracked
-# register owns 32 bits (one bit per value bit); a read of any still-live bit
-# marks the whole register used, and a write kills only the bits it defines
-# (`mov dl,1` keeps the upper 24 bits of incoming EDX live).
+# register owns 32 bits, so a read of any still-live bit marks the whole register
+# used.  For incoming-argument classification any write to a register (full or
+# partial, e.g. `mov dl,1` or `mov dx,[...]`) defines the whole register: reading
+# the untouched upper bits afterwards would be caller residue, not an argument
+# contract, and treating a partial write as preserving them marked ordinary
+# `thiscall` bodies as `fastcall` through a later full-width use (EV-7066).
 _REG_LAYOUT = (
     ("eax", 0, ("eax", "ax", "al", "ah")),
     ("ecx", 32, ("ecx", "cx", "cl", "ch")),
@@ -2695,6 +2698,7 @@ def _cfg_abi_walk(va):
     graph_edges = {}
     graph_callee = {}
     graph_call_slot_use = {}
+    graph_push_slot_use = {}
     graph_ret = set()
     frame_mask_true = set()
     frame_mask_false = set()
@@ -2912,9 +2916,16 @@ def _cfg_abi_walk(va):
                     slot_use = 0
                     if esp_at_call is not None:
                         for arg_k in range(int(callee.get("stack_args") or 0)):
-                            bits = slots.get(esp_at_call + 4 * arg_k, 0)
-                            if bits:
-                                slot_use |= bits
+                            entry = slots.get(esp_at_call + 4 * arg_k)
+                            if not entry:
+                                continue
+                            bits, push_addr = entry
+                            if not bits:
+                                continue
+                            slot_use |= bits
+                            if push_addr is not None:
+                                graph_push_slot_use[push_addr] = \
+                                    graph_push_slot_use.get(push_addr, 0) | bits
                     if slot_use:
                         used |= slot_use
                         live &= ~slot_use
@@ -2970,7 +2981,7 @@ def _cfg_abi_walk(va):
                     and ops[0].reg == ops[1].reg:
                 bits = REG_SUB.get(insn.reg_name(ops[0].reg).lower(), 0)
                 if bits:
-                    live &= ~bits
+                    live &= ~_reg_full_of(bits)
             elif mnemonic in ("or", "and") and len(ops) == 2 \
                     and ops[0].type == op_reg and ops[1].type == op_imm:
                 name = insn.reg_name(ops[0].reg).lower()
@@ -2982,13 +2993,13 @@ def _cfg_abi_walk(va):
                     immediate = ops[1].imm & mask
                     if (mnemonic == "or" and immediate == mask) \
                             or (mnemonic == "and" and immediate == 0):
-                        live &= ~bits
+                        live &= ~_reg_full_of(bits)
                     else:
                         hit = read_mask & live
                         if hit:
                             used |= _reg_full_of(hit)
                             live &= ~_reg_full_of(hit)
-                        live &= ~write_mask
+                        live &= ~_reg_full_of(write_mask)
             elif mnemonic == "mov" and len(ops) == 2 and ops[0].type == op_reg \
                     and ops[1].type == op_reg and ops[0].reg == ops[1].reg:
                 pass                    # mov ecx,ecx is a dialect no-op
@@ -3008,7 +3019,7 @@ def _cfg_abi_walk(va):
                 if hit:
                     used |= _reg_full_of(hit)
                     live &= ~_reg_full_of(hit)
-                live &= ~write_mask
+                live &= ~_reg_full_of(write_mask)
 
             # ---- stack offsets and memory operands -------------------------
             mem_esp = esp_off
@@ -3166,7 +3177,7 @@ def _cfg_abi_walk(va):
                         pname = insn.reg_name(ops[0].reg).lower()
                         pushed = REG_BITS.get(pname, 0)
                     if pushed:
-                        new_slots[new_esp_off] = pushed
+                        new_slots[new_esp_off] = (pushed, insn.address)
                     else:
                         new_slots.pop(new_esp_off, None)
                 else:
@@ -3223,7 +3234,20 @@ def _cfg_abi_walk(va):
                 break
             if mnemonic in ("jmp", "ljmp"):
                 targets = []
-                if not ops or ops[0].type == op_imm:
+                if len(ops) >= 2 and ops[-1].type == op_imm and all(
+                        o.type == op_imm for o in ops):
+                    # `ljmp seg:offset` carries the code selector first and the linear
+                    # landing address second; `0x15aac` switches to `8:0x15acc` and
+                    # returns `ret 8`, so the pops have to follow the offset.
+                    landing = ops[-1].imm & 0xFFFFFFFF
+                    if not landing:
+                        unresolved = True
+                    else:
+                        targets.append(landing)
+                        work.append((landing, live, esp_off, ebp_off, frame_broken,
+                                     ebp_from_save,
+                                     hops if is_local_target(landing) else hops + 1, slots))
+                elif not ops or ops[0].type == op_imm:
                     landing = ops[0].imm & 0xFFFFFFFF if ops else 0
                     if not landing:
                         unresolved = True
@@ -3348,7 +3372,7 @@ def _cfg_abi_walk(va):
             if masked_ebp:
                 read_mask &= ~EBP_BITS
             use = read_mask | (FLAGS_BIT if flags_read else 0)
-            deff = write_mask | (FLAGS_BIT if flags_write else 0)
+            deff = _reg_full_of(write_mask) | (FLAGS_BIT if flags_write else 0)
             side = bool(untracked_write)
             if any(op.type == op_mem for op in ops) and base_m != "lea":
                 side = True
@@ -3369,7 +3393,7 @@ def _cfg_abi_walk(va):
                 deff = 0
             elif mnemonic in ("int3", "hlt", "ud2", "iret", "iretd"):
                 use = read_mask
-                deff = write_mask | (FLAGS_BIT if flags_write else 0)
+                deff = _reg_full_of(write_mask) | (FLAGS_BIT if flags_write else 0)
                 if mnemonic in ("iret", "iretd"):
                     deff |= FLAGS_BIT
                 side = True
@@ -3393,7 +3417,7 @@ def _cfg_abi_walk(va):
                 side = True
                 if mnemonic == "push" and len(ops) == 1 and ops[0].type == op_reg \
                         and insn.reg_name(ops[0].reg).lower() in REG_BITS:
-                    use = 0
+                    use = graph_push_slot_use.get(addr, 0)
                     deff = 0
                 else:
                     use = read_mask | (FLAGS_BIT if flags_read else 0)
@@ -3403,16 +3427,16 @@ def _cfg_abi_walk(va):
                 if mnemonic == "pop" and len(ops) == 1 and ops[0].type == op_reg \
                         and insn.reg_name(ops[0].reg).lower() in REG_BITS:
                     use = 0
-                    deff = write_mask | (FLAGS_BIT if flags_write else 0)
+                    deff = _reg_full_of(write_mask) | (FLAGS_BIT if flags_write else 0)
                 else:
                     use = read_mask | (FLAGS_BIT if flags_read else 0)
-                    deff = write_mask | (FLAGS_BIT if flags_write else 0)
+                    deff = _reg_full_of(write_mask) | (FLAGS_BIT if flags_write else 0)
             elif mnemonic in ("xor", "sub", "sbb") and len(ops) == 2 \
                     and ops[0].type == op_reg and ops[1].type == op_reg \
                     and ops[0].reg == ops[1].reg:
                 bits = REG_SUB.get(insn.reg_name(ops[0].reg).lower(), 0)
                 use = FLAGS_BIT if (mnemonic == "sbb" and flags_read) else 0
-                deff = bits | (FLAGS_BIT if flags_write else 0)
+                deff = _reg_full_of(bits) | (FLAGS_BIT if flags_write else 0)
                 side = bool(untracked_write)
             elif mnemonic in ("or", "and") and len(ops) == 2 \
                     and ops[0].type == op_reg and ops[1].type == op_imm:
@@ -3425,7 +3449,7 @@ def _cfg_abi_walk(va):
                 if (mnemonic == "or" and immediate == mask) \
                         or (mnemonic == "and" and immediate == 0):
                     use = 0
-                    deff = bits | (FLAGS_BIT if flags_write else 0)
+                    deff = _reg_full_of(bits) | (FLAGS_BIT if flags_write else 0)
                     side = bool(untracked_write)
             elif mnemonic == "mov" and len(ops) == 2 and ops[0].type == op_reg \
                     and ops[1].type == op_reg and ops[0].reg == ops[1].reg:
@@ -3443,25 +3467,25 @@ def _cfg_abi_walk(va):
                 side = False
             elif mnemonic in ("jmp", "ljmp"):
                 use = read_mask | (FLAGS_BIT if flags_read else 0)
-                deff = write_mask | (FLAGS_BIT if flags_write else 0)
+                deff = _reg_full_of(write_mask) | (FLAGS_BIT if flags_write else 0)
                 side = True
             elif grp_jump in insn.groups or mnemonic.startswith("loop") \
                     or mnemonic in ("jecxz", "jcxz"):
                 use = read_mask | (FLAGS_BIT if flags_read else 0)
                 if mnemonic.startswith("loop") or mnemonic in ("jecxz", "jcxz"):
                     use |= ECX_BITS
-                deff = write_mask | (FLAGS_BIT if flags_write else 0)
+                deff = _reg_full_of(write_mask) | (FLAGS_BIT if flags_write else 0)
                 side = True
             elif rep_prefix or base_m.startswith(("movs", "stos", "lods", "cmps",
                                                   "scas")) or mnemonic.startswith("rep"):
                 use = read_mask | (FLAGS_BIT if flags_read else 0)
                 if rep_prefix or mnemonic.startswith("rep"):
                     use |= ECX_BITS
-                deff = write_mask | (FLAGS_BIT if flags_write else 0)
+                deff = _reg_full_of(write_mask) | (FLAGS_BIT if flags_write else 0)
                 side = True
             elif base_m.startswith("xlat"):
                 use = read_mask | EAX_BITS | EBX_BITS
-                deff = write_mask | (FLAGS_BIT if flags_write else 0)
+                deff = _reg_full_of(write_mask) | (FLAGS_BIT if flags_write else 0)
                 side = True
             elif base_m in ("in", "out", "ins", "outs", "rdmsr", "wrmsr",
                             "rdpmc", "invd", "wbinvd", "invlpg", "lgdt", "lidt",
@@ -3469,7 +3493,7 @@ def _cfg_abi_walk(va):
                             "sysenter", "sysexit", "syscall", "sysret", "bound"):
                 side = True
                 use = read_mask | (FLAGS_BIT if flags_read else 0)
-                deff = write_mask | (FLAGS_BIT if flags_write else 0)
+                deff = _reg_full_of(write_mask) | (FLAGS_BIT if flags_write else 0)
                 if base_m in ("int", "into"):
                     deff |= VOLATILE_BITS | FLAGS_BIT
             # A saved/restored EBP or a frame-derived EBP is not an incoming
@@ -3489,8 +3513,12 @@ def _cfg_abi_walk(va):
             succs = succ_map.get(a, [])
             for s in succs:
                 out |= live_in.get(s, 0)
+            # The runtime returns one dword in EAX (no adapter compares EDX as a return half),
+            # so EAX is the only register a `ret` demands. Seeding EDX too marked every body
+            # whose epilogue did not define EDX as reading an incoming EDX (EV-7066), which is
+            # what made plain `thiscall` bodies look like `fastcall` ones.
             if not succs and a in graph_ret:
-                out |= EAX_BITS | EDX_BITS
+                out |= EAX_BITS
             deff = node_def[a]
             requested = node_side[a] or bool(deff & out)
             lin = (node_use[a] | (out & ~deff)) if requested else out
@@ -10237,10 +10265,14 @@ EFFECT_MAX_ZERO_FIELDS = 4
 WRITABLE = 0x1               # XBE section flag the fixture needs to plant a tag
 EXECUTABLE = 0x4             # XBE section flag a direct-call target must carry
 EFFECT_ABI = {"kThiscall0": "kThiscall0", "kThiscall1": "kThiscall1",
-              "kThiscall2": "kThiscall2",
+              "kThiscall2": "kThiscall2", "kThiscall3": "kThiscall3",
+              "kThiscall4": "kThiscall4", "kThiscall5": "kThiscall5",
+              "kThiscall6": "kThiscall6",
               "kStdcall1": "kStdcall", "kStdcall2": "kStdcall", "kStdcall3": "kStdcall",
+              "kStdcall4": "kStdcall", "kStdcall5": "kStdcall", "kStdcall6": "kStdcall",
               "kCdecl0": "kCdecl", "kCdecl1": "kCdecl",
-              "kCdecl2": "kCdecl", "kCdecl3": "kCdecl"}
+              "kCdecl2": "kCdecl", "kCdecl3": "kCdecl",
+              "kCdecl4": "kCdecl", "kCdecl5": "kCdecl", "kCdecl6": "kCdecl"}
 
 
 def effect_slug(va):
@@ -10255,18 +10287,23 @@ def effect_proto(call, name):
     """The declaration `cycle.py scaffold --proto` writes, one per convention the stand calls.
 
     Only `kThiscall0`/`kThiscall1` are register conventions (`mov edx,[esp+4]; call; ret 4`).
-    `kThiscall2` is emitted by `EmitStackArgsStub`, which pushes `self` and both arguments as
-    stack words before a plain `call`, so the callee is `__cdecl` -- `guest_call.h` spells the
-    adapter `Thiscall2Entry = __cdecl (self, a, b)` and `patch.cpp`'s stub pops them. Declaring
-    it `__fastcall` made the translation read `arg1` from EDX instead of `[esp+8]`, which is a
-    wild pointer built from the caller's leftovers (EV-5319).
+    `kThiscallN` for N >= 2 is emitted by `EmitStackArgsStub`, which pushes `self` and all N
+    arguments as stack words before a plain `call`, so the callee is `__cdecl` --
+    `guest_call.h` spells the adapter `ThiscallNEntry = __cdecl (self, a1..aN)` and
+    `patch.cpp`'s stub pops them. Declaring it `__fastcall` made the translation read `arg1`
+    from EDX instead of `[esp+8]`, which is a wild pointer built from the caller's leftovers
+    (EV-5319).
     """
     if call == "kThiscall0":
         return f"uint32_t __fastcall {name}(uint32_t self_va);"
     if call == "kThiscall1":
         return f"uint32_t __fastcall {name}(uint32_t self_va, uint32_t arg1);"
-    if call == "kThiscall2":
-        return f"uint32_t __cdecl {name}(uint32_t self_va, uint32_t arg1, uint32_t arg2);"
+    if call.startswith("kThiscall"):
+        n = int(call[len("kThiscall"):])
+        params = ", ".join(f"uint32_t arg{index + 1}" for index in range(n))
+        return f"uint32_t __cdecl {name}(uint32_t self_va, {params});"
+    if not call.startswith(("kStdcall", "kCdecl")):
+        raise ValueError(f"unknown effect calling convention {call!r}")
     n = int(call[len("kStdcall"):] if call.startswith("kStdcall") else call[len("kCdecl"):])
     calling = "__stdcall" if call.startswith("kStdcall") else "__cdecl"
     params = ", ".join(f"uint32_t arg{index + 1}" for index in range(n)) or "void"
@@ -10729,7 +10766,8 @@ def effect_ptr_origins(insns, frame_at, frame_depth, first_va, size, call_pops, 
     whole 4-byte word of the caller stack; EBP formals use the measured frame depth.  Pointer
     arithmetic with a constant displacement (`add ecx,4`, `sub ecx,4`) keeps the block origin
     with the adjusted offset; a call preserves ECX only when its contract proves the callee
-    never writes it.
+    never writes it.  A direct call's result is the planted output block of the recorder stub
+    (`("out", 0, off)`), so a body that dereferences the returned pointer is modelled.
     """
     op_imm, op_reg, op_mem = 2, 1, 3
     addrs, index, successors = effect_cfg(insns, first_va, size)
@@ -10742,6 +10780,8 @@ def effect_ptr_origins(insns, frame_at, frame_depth, first_va, size, call_pops, 
             cur = {reg: val for reg, val in old.items()
                    if reg not in VOLATILE_REGS
                    or (reg == "ecx" and child.get("ecx_preserved"))}
+            if child.get("direct"):
+                cur["eax"] = ("out", 0, 0)
         else:
             info = effect_written_info(insn)
             if info is None:
@@ -10877,8 +10917,154 @@ def effect_const_regs(insns, first_va, size, call_pops, depth_at):
     return {insn.address: dict(states.get(pos, {})) for pos, insn in enumerate(insns)}
 
 
+def effect_comparable_regs(insns, frame_at, frame_depth, first_va, size, ptr_origins,
+                           call_pops, depth_at, call_contracts=None):
+    """Full-width registers provably holding a value the fixture makes equal on both sides.
+
+    Tags: "self"/"arg"/"fld" for a fixture block pointer / caller-stack word / a word read
+    from a planted fixture block field, "ret" for the planted output block a direct call
+    answers with (a pointer whose contents are compared like the receiver), and "val" for
+    anything computed only from constants and those values (arithmetic, `lea` over a fixture
+    block, a 32-bit load from absolute image memory).  A host stack address (`esp`/`ebp`
+    arithmetic, `lea [ebp+8]`) is never tagged: the original frame and the translated frame
+    live at different addresses, so such a word differs between the two sides and cannot be
+    recorded.  A load through a "val" or "fld" base is not followed either (a deeper chain
+    needs a real heap).
+    """
+    op_imm, op_reg, op_mem = 2, 1, 3
+    addrs, index, successors = effect_cfg(insns, first_va, size)
+
+    def mem_tag(pos, old, insn, op):
+        if op.mem.index:
+            return None
+        raw_base = insn.reg_name(op.mem.base).lower() if op.mem.base else ""
+        if raw_base in ("esp", "ebp"):
+            depth = depth_at.get(insn.address)
+            if depth is None:
+                return None
+            slot = None
+            if raw_base == "esp":
+                effective = op.mem.disp - depth
+                if effective >= 4 and (effective - 4) % 4 == 0:
+                    slot = (effective - 4) // 4
+            else:
+                if not frame_at.get(insn.address) or frame_depth is None:
+                    return None
+                entry_off = op.mem.disp - frame_depth
+                if entry_off >= 4 and (entry_off - 4) % 4 == 0:
+                    slot = (entry_off - 4) // 4
+            if slot is not None and 0 <= slot <= 2 and op.size in (1, 2, 4):
+                return "arg"
+            return None
+        if not raw_base:
+            if op.size in (1, 2, 4) and 0 < op.mem.disp < 0x10000000:
+                return "val"
+            return None
+        base = raw_base
+        if base not in old:
+            return None
+        if old[base] in ("self", "arg", "ret") and op.size in (1, 2, 4):
+            return "fld"
+        return None
+
+    def transfer(pos, old):
+        insn = insns[pos]
+        if insn.mnemonic == "call":
+            child = (call_contracts or {}).get(insn.address) or {}
+            cur = {reg: val for reg, val in old.items()
+                   if reg not in VOLATILE_REGS
+                   or (reg == "ecx" and child.get("ecx_preserved"))}
+            if child.get("direct"):
+                cur["eax"] = "ret"
+        else:
+            info = effect_written_info(insn)
+            if info is None:
+                return {}
+            families = info[0]
+            cur = {reg: val for reg, val in old.items() if reg not in families}
+        if insn.mnemonic in ("cmp", "test", "push", "pushal", "pushad", "pusha"):
+            return cur
+        ops = insn.operands
+        if not ops or ops[0].type != op_reg:
+            return cur
+        raw_dest = insn.reg_name(ops[0].reg).lower()
+        if raw_dest not in FULL_REGS or ops[0].size != 4:
+            return cur
+
+        def value_of(op, size_ok=True):
+            if op.type == op_imm:
+                return "val"
+            if op.type == op_reg:
+                raw = insn.reg_name(op.reg).lower()
+                if raw not in FULL_REGS or op.size != 4:
+                    return None
+                return old.get(raw)
+            if op.type == op_mem:
+                return mem_tag(pos, old, insn, op)
+            return None
+
+        m = insn.mnemonic
+        tag = None
+        if m == "mov" and len(ops) == 2:
+            tag = value_of(ops[1])
+        elif m in ("movzx", "movsx", "movsxd") and len(ops) == 2:
+            if value_of(ops[1]) is not None:
+                tag = "val"
+        elif m == "lea" and len(ops) == 2 and ops[1].type == op_mem:
+            mem = ops[1].mem
+            raw_base = insn.reg_name(mem.base).lower() if mem.base else ""
+            if raw_base in ("esp", "ebp"):
+                tag = None
+            else:
+                base_ok = (not raw_base) or (raw_base in old)
+                index_ok = True
+                if mem.index:
+                    raw_idx = insn.reg_name(mem.index).lower()
+                    index_ok = raw_idx in FULL_REGS and raw_idx in old
+                if base_ok and index_ok:
+                    if not mem.index and raw_base and old.get(raw_base) == "ret":
+                        tag = "ret"
+                    else:
+                        tag = "val"
+        elif m in ("xor", "sub") and len(ops) == 2 and ops[1].type == op_reg \
+                and insn.reg_name(ops[1].reg).lower() == raw_dest:
+            tag = "val"
+        elif m in ("neg", "not", "inc", "dec") and len(ops) >= 1:
+            if raw_dest in old:
+                tag = "val"
+        elif m in ("add", "sub", "and", "or", "xor", "shl", "shr", "sar",
+                   "rol", "ror", "imul") and len(ops) == 2:
+            if raw_dest in old and value_of(ops[1]) is not None:
+                tag = "val"
+        elif m == "imul" and len(ops) == 3:
+            if value_of(ops[1]) is not None and value_of(ops[2]) is not None:
+                tag = "val"
+        if tag is not None:
+            cur[raw_dest] = tag
+        return cur
+
+    states = {0: {"ecx": "self"}}
+    work = [0]
+    while work:
+        pos = work.pop()
+        old = states[pos]
+        out = transfer(pos, old)
+        out_set = frozenset(out.items())
+        for nxt in successors[pos]:
+            if nxt not in states:
+                states[nxt] = dict(out_set)
+                work.append(nxt)
+                continue
+            old_set = frozenset(states[nxt].items())
+            joined = old_set & out_set
+            if joined != old_set:
+                states[nxt] = dict(joined)
+                work.append(nxt)
+    return {insn.address: dict(states.get(pos, {})) for pos, insn in enumerate(insns)}
+
+
 def effect_shadow_stacks(insns, frame_at, frame_depth, first_va, size, ptr_origins,
-                         call_pops, depth_at, const_at=None):
+                         call_pops, depth_at, const_at=None, cmp_at=None):
     """Outgoing stack words, top first, as a must-analysis with provenance tags.
 
     The length of each tuple is always `depth / 4`; a merge that disagrees becomes None.
@@ -10900,6 +11086,8 @@ def effect_shadow_stacks(insns, frame_at, frame_depth, first_va, size, ptr_origi
                 return ("ptr", kind, slot, off)
             if const_at and raw in const_at.get(insn.address, {}):
                 return ("imm", const_at[insn.address][raw])
+            if cmp_at and raw in cmp_at.get(insn.address, {}):
+                return ("val",)
             if raw in ("esp", "ebp"):
                 return ("host", raw)
             return None
@@ -10915,10 +11103,10 @@ def effect_shadow_stacks(insns, frame_at, frame_depth, first_va, size, ptr_origi
                     if idx < len(cur):
                         return cur[idx]
                 effective = op.mem.disp - depth
-                if op.size == 4 and effective >= 4 and (effective - 4) % 4 == 0:
+                if op.size in (1, 2, 4) and effective >= 4 and (effective - 4) % 4 == 0:
                     slot = (effective - 4) // 4
                     if 0 <= slot <= 2:
-                        return ("ptr", "arg", slot, 0)
+                        return ("ptr", "arg", slot, 0) if op.size == 4 else ("val",)
                 return None
             if raw_base == "ebp":
                 if not frame_at.get(insn.address) or frame_depth is None or depth is None:
@@ -10930,14 +11118,16 @@ def effect_shadow_stacks(insns, frame_at, frame_depth, first_va, size, ptr_origi
                     idx = current_off // 4
                     if idx < len(cur):
                         return cur[idx]
-                if op.size == 4 and entry_off >= 4 and (entry_off - 4) % 4 == 0:
+                if op.size in (1, 2, 4) and entry_off >= 4 and (entry_off - 4) % 4 == 0:
                     slot = (entry_off - 4) // 4
                     if 0 <= slot <= 2:
-                        return ("ptr", "arg", slot, 0)
+                        return ("ptr", "arg", slot, 0) if op.size == 4 else ("val",)
                 return None
             base = effect_canon_reg(raw_base)
             if base in ptr_origins.get(insn.address, {}):
-                return ("safe",)
+                if op.size == 4:
+                    return ("safe",)
+                return ("val",)
             if not raw_base and 0 < op.mem.disp < 0x10000000 and op.size <= 4:
                 return ("safe",)
             return None
@@ -11021,7 +11211,7 @@ def effect_shadow_stacks(insns, frame_at, frame_depth, first_va, size, ptr_origi
                             return None
                         off = op.mem.disp - frame_depth + depth
                     if off < 0 or off + op.size > depth:
-                        return None
+                        return cur
                     if m == "mov" and len(insn.operands) == 2 and op.size == 4 and off % 4 == 0:
                         idx = off // 4
                         if idx >= len(cur):
@@ -11065,11 +11255,16 @@ def effect_shadow_stacks(insns, frame_at, frame_depth, first_va, size, ptr_origi
 
 def effect_writable(va):
     """True when the address sits in a WRITABLE section, so the stand may plant a tag there."""
+    return effect_readable(va) and bool(guest_image().section_for_va(va)["flags"] & WRITABLE)
+
+
+def effect_readable(va):
+    """True when the address sits in a mapped image section."""
     try:
         section = guest_image().section_for_va(va)
     except (ValueError, AssertionError, KeyError):
         return False
-    return bool(section and section["flags"] & WRITABLE)
+    return bool(section)
 
 
 def effect_ret_mask(insns, op_reg, op_imm, call_contracts=None):
@@ -11146,9 +11341,11 @@ def effect_ret_mask(insns, op_reg, op_imm, call_contracts=None):
 def effect_xmm_defined(insns, first_va, size):
     """Must-analysis that refuses any XMM read before the register is fully defined.
 
-    Returns `(xmm_at, None)` or `(None, problem)`.  Scalar/partial writes leave the definedness
-    of the destination unchanged; a call clears every XMM; self `xorps/xorpd/pxor` is allowed
-    without a prior definition because it does not read its source lanes.
+    Returns `(xmm_at, None)` or `(None, problem)`.  Scalar single/double instructions read and
+    write only the low lane, so their own lane is tracked as `low:<reg>`: a `movss xmm0,[mem]`
+    defines what a following `movss [mem],xmm0` reads, while a full-width consumer still needs
+    the whole register.  Other partial writes leave the destination unchanged; a call clears
+    every XMM; self `xorps/xorpd/pxor` is a full write and needs no prior definition.
     """
     addrs, index, successors = effect_cfg(insns, first_va, size)
     partial_mnemonics = {
@@ -11186,21 +11383,30 @@ def effect_xmm_defined(insns, first_va, size):
             if a == b and a.startswith("xmm"):
                 self_zero = True
                 read_names.discard(a)
+        scalar = m.endswith("ss") or m.endswith("sd")
         if not check_only:
             for name in sorted(read_names):
-                if name not in state:
+                if scalar:
+                    ok = name in state or f"low:{name}" in state
+                else:
+                    ok = name in state
+                if not ok:
                     return None, (f"reads XMM register {name} before writing it at "
                                   f"{insn.address:#010x}")
         if m == "call":
             full_writes = set()
-            new_state = frozenset()
+            low_writes = set()
+        elif scalar:
+            full_writes = set()
+            low_writes = {f"low:{name}" for name in write_names}
         else:
             full_writes = set()
+            low_writes = set()
             for name in write_names:
-                if m.endswith("ss") or m.endswith("sd") or m in partial_mnemonics:
+                if m in partial_mnemonics:
                     continue
                 full_writes.add(name)
-            new_state = frozenset(set(state) | full_writes)
+        new_state = frozenset(set(state) | full_writes | low_writes)
         return new_state, None
 
     states = {0: frozenset()}
@@ -11294,7 +11500,10 @@ COMPOSE_FASTCALL = ("kThiscall0", "kThiscall1")
 # The conventions whose caller pushes its arguments, so a transcription that reads `[esp+4]` or
 # `[ebp+8]` reads the argument the host caller put there. Under `__fastcall` that word is the
 # host caller's own, which is why the C++ route names the slot instead of locating it.
-COMPOSE_STACK_CALLS = ("kStdcall1", "kCdecl1", "kCdecl2", "kCdecl3")
+COMPOSE_STACK_CALLS = ("kStdcall1", "kStdcall2", "kStdcall3",
+                       "kStdcall4", "kStdcall5", "kStdcall6",
+                       "kCdecl1", "kCdecl2", "kCdecl3",
+                       "kCdecl4", "kCdecl5", "kCdecl6")
 COMPOSE_WRITE_ONLY = ("mov", "movzx", "movsx", "lea", "pop")
 COMPOSE_READ_WRITE = ("add", "sub", "and", "or", "xor", "shl", "sal", "shr", "sar", "inc",
                       "dec", "neg", "not", "imul", "xchg", "adc", "sbb",
@@ -11318,8 +11527,11 @@ COMPOSE_BRANCHES = frozenset(("jmp", "jcxz", "jecxz") + tuple(
     "j" + suffix for suffix in ("e", "z", "ne", "nz", "g", "ge", "l", "le", "a", "ae", "b",
                                 "be", "s", "ns", "o", "no", "p", "np", "pe", "po")))
 EFFECT_ARGS = {"kThiscall0": 0, "kThiscall1": 1, "kThiscall2": 2,
+               "kThiscall3": 3, "kThiscall4": 4, "kThiscall5": 5, "kThiscall6": 6,
                "kStdcall1": 1, "kStdcall2": 2, "kStdcall3": 3,
-               "kCdecl0": 0, "kCdecl1": 1, "kCdecl2": 2, "kCdecl3": 3}
+               "kStdcall4": 4, "kStdcall5": 5, "kStdcall6": 6,
+               "kCdecl0": 0, "kCdecl1": 1, "kCdecl2": 2, "kCdecl3": 3,
+               "kCdecl4": 4, "kCdecl5": 5, "kCdecl6": 6}
 
 
 def compose_constant(value):
@@ -12235,6 +12447,7 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
     direct_targets = []
     direct_target_by_va = {}
     direct_dynamic = 0
+    direct_backward = []
     if direct:
         if not allow_calls:
             return None, "direct call mode requires allow_calls"
@@ -12266,12 +12479,17 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                 return None, (f"direct call mode needs immediate branches "
                               f"(at {insn.address:#010x})")
             target = insn.operands[0].imm & 0xFFFFFFFF
-            if not (insn.address < target < va + len(raw)):
+            if not (va <= target < va + len(raw)):
                 return None, (f"direct call mode needs forward-only in-body branches "
                               f"(branch at {insn.address:#010x} targets {target:#010x})")
             if target not in branch_addrs:
                 return None, (f"direct call mode branch target {target:#010x} is not an "
                               f"instruction boundary")
+            if target <= insn.address:
+                if insn.mnemonic in ("jmp", "ljmp"):
+                    return None, (f"direct call mode needs forward-only in-body branches "
+                                  f"(branch at {insn.address:#010x} targets {target:#010x})")
+                direct_backward.append(insn.address)
             branch_count += 1
         direct_dynamic = 1 if branch_count else 0
         import draftbody
@@ -12392,8 +12610,12 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
     ptr_origins = effect_ptr_origins(
         insns, frame_at, frame_depth, va, len(raw), call_pops, depth_at, call_contracts)
     const_at = effect_const_regs(insns, va, len(raw), call_pops, depth_at)
+    cmp_at = effect_comparable_regs(
+        insns, frame_at, frame_depth, va, len(raw), ptr_origins, call_pops, depth_at,
+        call_contracts)
     shadow_at = effect_shadow_stacks(
-        insns, frame_at, frame_depth, va, len(raw), ptr_origins, call_pops, depth_at, const_at)
+        insns, frame_at, frame_depth, va, len(raw), ptr_origins, call_pops, depth_at,
+        const_at, cmp_at)
     xmm_at, xmm_problem = effect_xmm_defined(insns, va, len(raw))
     if xmm_problem:
         return None, xmm_problem
@@ -12429,6 +12651,7 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
     field_copies = []
     self_state_reads = set()
     self_state_writes = set()
+    direct_ret_block = False
 
     def note_arg_slot(slot):
         if not (0 <= slot <= 2):
@@ -12498,6 +12721,21 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
             if base not in ("esp", "ebp") and value and value not in arith:
                 arith.append(value)
                 consts.add(value)
+    written_arg_words = set()
+    for check in insns:
+        if check.address not in depth_at or not effect_writes_memory(check):
+            continue
+        dst = check.operands[0] if check.operands else None
+        if dst is None or dst.type != op_mem or dst.size != 4 or dst.mem.index:
+            continue
+        raw_base = check.reg_name(dst.mem.base).lower() if dst.mem.base else ""
+        entry_off = None
+        if raw_base == "esp" and depth_at[check.address] is not None:
+            entry_off = dst.mem.disp - depth_at[check.address]
+        elif raw_base == "ebp" and frame_at.get(check.address) and frame_depth is not None:
+            entry_off = dst.mem.disp - frame_depth
+        if entry_off is not None and entry_off >= 4 and (entry_off - 4) % 4 == 0:
+            written_arg_words.add((entry_off - 4) // 4)
     for insn in insns:
         if insn.address not in depth_at:
             continue
@@ -12518,7 +12756,14 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
         # the fixture cannot supply. The must-analysis is over the CFG, so any path that
         # redefines ECX kills the self alias at the join.
         if mnemonic != "call" and "ecx" in reads and ecx_self_at.get(addr):
-            self_read = True
+            # `xor ecx,ecx` / `sub ecx,ecx` zero the register: capstone still reports ECX
+            # as read (read-modify-write), but the incoming self is not used.
+            zeroing = (mnemonic in ("xor", "sub") and len(insn.operands) == 2
+                       and insn.operands[0].type == op_reg
+                       and insn.operands[1].type == op_reg
+                       and insn.operands[0].reg == insn.operands[1].reg)
+            if not zeroing:
+                self_read = True
         if mnemonic == "call" or eax_bits:
             eax_written = True
         if mnemonic == "call":
@@ -12538,11 +12783,13 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                                       f"{len(shadow)} stack word(s), callee reads {need}")
                     for slot in range(need):
                         entry = shadow[slot]
-                        if not isinstance(entry, tuple) or entry[0] not in ("imm", "ptr", "safe"):
+                        if not isinstance(entry, tuple) or \
+                                entry[0] not in ("imm", "ptr", "safe", "val"):
                             return None, (f"call at {addr:#010x} argument word "
-                                          f"{slot} is not fixture-safe")
+                                          f"{slot} is not fixture-safe "
+                                          f"({entry[0] if isinstance(entry, tuple) else entry!r})")
                         if entry[0] == "ptr":
-                            if entry[1] not in ("self", "arg"):
+                            if entry[1] not in ("self", "arg", "fld", "out"):
                                 return None, (f"call at {addr:#010x} argument word "
                                               f"{slot} has unknown pointer origin")
                             if entry[1] == "self":
@@ -12550,19 +12797,19 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                 if dm.get("ecx"):
                     ecx_origin = origin_at.get("ecx")
                     ecx_const = const_at.get(addr, {}).get("ecx")
-                    if ecx_origin is not None and ecx_origin[0] in ("self", "arg"):
+                    if ecx_origin is not None and ecx_origin[0] in ("self", "arg", "fld", "out"):
                         if ecx_origin[0] == "self":
                             self_read = True
-                    elif ecx_const is None:
+                    elif ecx_const is None and "ecx" not in cmp_at.get(addr, {}):
                         return None, (f"call at {addr:#010x} passes a non-comparable "
                                       f"ECX to target {dm['target']:#010x}")
                 if dm.get("edx"):
                     edx_origin = origin_at.get("edx")
                     edx_const = const_at.get(addr, {}).get("edx")
-                    if edx_origin is not None and edx_origin[0] in ("self", "arg"):
+                    if edx_origin is not None and edx_origin[0] in ("self", "arg", "fld", "out"):
                         if edx_origin[0] == "self":
                             self_read = True
-                    elif edx_const is None:
+                    elif edx_const is None and "edx" not in cmp_at.get(addr, {}):
                         return None, (f"call at {addr:#010x} passes a non-comparable "
                                       f"EDX to target {dm['target']:#010x}")
             else:
@@ -12665,10 +12912,11 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                         verb = "writes" if is_write else "reads"
                         return None, f"{verb} the return address at {addr:#010x}"
                     if arg_disp >= 4:
-                        if is_write:
+                        if is_write and not ((arg_disp - 4) % 4 == 0 and op.size == 4):
                             return None, f"writes a caller stack argument at {addr:#010x}"
-                        touched = (arg_disp - 4 + op.size + 3) // 4
-                        arg_words = max(arg_words, touched)
+                        if is_read:
+                            touched = (arg_disp - 4 + op.size + 3) // 4
+                            arg_words = max(arg_words, touched)
                 elif base == "ebp":
                     if not frame_at.get(addr) or frame_depth is None:
                         return None, f"dereferences EBP without a frame at {addr:#010x}"
@@ -12680,12 +12928,15 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                         verb = "writes" if is_write else "reads"
                         return None, f"{verb} the saved frame at {addr:#010x}"
                     if entry_off >= 4:
-                        if is_write:
+                        if is_write and not ((entry_off - 4) % 4 == 0 and op.size == 4):
                             return None, f"writes a caller stack argument at {addr:#010x}"
-                        touched = (entry_off - 4 + op.size + 3) // 4
-                        arg_words = max(arg_words, touched)
+                        if is_read:
+                            touched = (entry_off - 4 + op.size + 3) // 4
+                            arg_words = max(arg_words, touched)
                 elif origin is not None:
                     kind, slot, base_off = origin
+                    if kind == "arg" and slot in written_arg_words:
+                        return None, f"dereferences a modified caller argument at {addr:#010x}"
                     disp = op.mem.disp + base_off
                     if kind == "self":
                         self_read = True
@@ -12729,6 +12980,18 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                             why = note_arg_slot(container_code - 1)
                             if why:
                                 return None, why
+                    elif kind == "out":
+                        # The direct-call stub answers with a pointer into its planted output
+                        # block (`g_direct_out_block + (calls - 1) * 16`).  `effect_row` sets
+                        # bit 0x40 of direct_dynamic so the stand arms the stub with that block
+                        # and compares its whole contents after each side.  A body that only
+                        # calls and returns the value keeps the scalar answer grid; the block
+                        # mode is required only once the body actually dereferences it.
+                        max_shift = max(ncalls - 1, 0) * 16
+                        if not (disp >= 0 and disp + op.size + max_shift <= 0x1000):
+                            return None, (f"return block displacement {disp:#x} is outside "
+                                          f"the block at {addr:#010x}")
+                        direct_ret_block = True
                     if is_write and kind in ("self", "arg") \
                             and len(insn.operands) > 1 \
                             and insn.operands[1].type == op_reg and insn.operands[1].size == 4:
@@ -12770,8 +13033,17 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                     for window in span:
                         if window in windows:
                             continue
-                        if not effect_writable(window):
-                            return None, f"window {window:#010x} is not writable"
+                        if is_write:
+                            if not effect_writable(window):
+                                return None, f"window {window:#010x} is not writable"
+                        else:
+                            # A read-only constant is the image's own immovable data: both
+                            # sides read the same bytes, so there is nothing to plant and no
+                            # writable address to demand.  Writes (and read-modify-write)
+                            # above still need a writable window.
+                            if not effect_readable(window):
+                                return None, f"window {window:#010x} is not mapped"
+                            continue
                         if len(windows) == EFFECT_MAX_WINDOWS:
                             return None, f"more than {EFFECT_MAX_WINDOWS} absolute windows"
                         windows.append(window)
@@ -12853,22 +13125,29 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
             imms.append(value)
     pops = facts["pops"] or 0
     if self_read:
-        # EV-5300 widened the stand to two stack words: the patch layer already
-        # carries kThiscall2 (`ret 8`), and the probe stack helper lays out word
-        # two the same way, so the second word is compared, never guessed.
-        if pops not in (0, 1, 2) or arg_words > 3 or arg_words > pops + 1:
+        # The shared stand carries six stack words for every convention. A callee that
+        # reads ECX as `self` must also pop every stack word it reads: with a bare `ret`
+        # (`pops=0`) an argument `[esp+4]` is the caller's residue, not a planted word
+        # (EV-5300; confirmed by `0x001882d8`, a `ret` body comparing ECX with `[esp+4]`).
+        if pops > 6 or arg_words > 6 or arg_words > pops:
             return None, f"thiscall pops={pops} args={arg_words} needs its own stand"
         call = f"kThiscall{pops}"
-    elif 1 <= pops <= 3 and arg_words <= 3 and arg_words <= pops:
+    elif 1 <= pops <= 6 and arg_words <= 6 and arg_words <= pops:
         call = f"kStdcall{pops}"
-    elif pops == 0 and arg_words <= 3:
+    elif pops == 0 and arg_words <= 6:
         call = f"kCdecl{arg_words}"
     else:
         return None, f"pops={pops} args={arg_words} needs its own stand"
     callers = int(row.get("caller_sites", 0) or 0)
     arg_slots.sort()
     arg_node = arg_slots[0] if arg_slots else None
-    arg_bound_mask = effect_arg_bound_mask(insns, frame_at, frame_depth, depth_at, arg_slots)
+    bound_branches = set()
+    arg_bound_mask = effect_arg_bound_mask(
+        insns, frame_at, frame_depth, depth_at, arg_slots, branches=bound_branches)
+    for baddr in direct_backward:
+        if baddr not in bound_branches:
+            return None, (f"direct call mode needs forward-only in-body branches "
+                          f"(branch at {baddr:#010x} is not bounded by an argument)")
     member = {"va": va, "size": len(raw), "call": call, "pops": pops, "reads": arg_words,
               "ret_mask": ret_mask, "windows": sorted(windows), "callers": callers,
               "imm": imm, "imms": imms,
@@ -12903,13 +13182,14 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
             "direct_edx": direct_meta["edx"],
             "direct_calls": len(direct_metas),
             "direct_dynamic": direct_dynamic,
+            "direct_ret_block": direct_ret_block,
             "direct_targets": [dict(target) for target in direct_targets],
             "direct_target_count": len(direct_targets),
         })
     return member, None
 
 
-def effect_arg_bound_mask(insns, frame_at, frame_depth, depth_at, arg_slots):
+def effect_arg_bound_mask(insns, frame_at, frame_depth, depth_at, arg_slots, branches=None):
     """Stack argument words that bound a counted loop (`cmp cursor, arg` + backward `jl`).
 
     The fixture grid feeds huge negative/positive tags into every argument; a bit reader
@@ -12933,9 +13213,9 @@ def effect_arg_bound_mask(insns, frame_at, frame_depth, depth_at, arg_slots):
         if off is None or off < 4 or (off - 4) % 4:
             return None
         word = (off - 4) // 4
-        return word if 0 <= word <= 2 else None
+        return word if 0 <= word <= 5 else None
 
-    allowed = {0, 1, 2} - set(arg_slots)  # pointer-node slots are replaced by a planted block
+    allowed = set(range(6)) - set(arg_slots)  # pointer-node slots are replaced by a planted block
     arg_regs = {}
     candidates = 0
     mask = 0
@@ -12971,9 +13251,13 @@ def effect_arg_bound_mask(insns, frame_at, frame_depth, depth_at, arg_slots):
                 and insn.operands[0].type == 2:
             target = insn.operands[0].imm & 0xFFFFFFFF
             if target <= insn.address:
-                for slot in range(3):
+                matched = False
+                for slot in range(6):
                     if candidates & (1 << slot) and slot in allowed:
                         mask |= 1 << slot
+                        matched = True
+                if matched and branches is not None:
+                    branches.add(insn.address)
         loaded = None
         if mnem == "mov" and len(insn.operands) == 2 and insn.operands[0].type == 1 \
                 and insn.operands[0].size == 4:
@@ -13072,6 +13356,30 @@ def effect_selftest():
               and member.get("arg_node") == want_nodes[0])
         got = (f"admitted, {member['call']} argument words {member['arg_nodes']}"
                if member is not None else f"refused: {why}")
+        failed += 0 if ok else 1
+        print(f"[selftest] {'PASS' if ok else 'FAIL'}  {label}\n           {got}")
+    abi_cases = [
+        ("a cdecl body reading four argument words is admitted as kCdecl4",
+         bytes.fromhex("8b442404034424080344240c03442410c3"), "kCdecl4"),
+        ("a stdcall body reading six argument words is admitted as kStdcall6",
+         bytes.fromhex("8b442404034424080344240c034424100344241403442418c21800"),
+         "kStdcall6"),
+        ("a thiscall body reading six argument words is admitted as kThiscall6",
+         bytes.fromhex("89c8034424080344240c034424100344241403442418c21800"),
+         "kThiscall6"),
+        ("the real cdecl4 body 0x003806fe is admitted as kCdecl4",
+         0x003806FE, "kCdecl4"),
+        ("the real zeroing-idiom body 0x002f4a0f is admitted as kCdecl2",
+         0x002F4A0F, "kCdecl2"),
+    ]
+    for label, source, want_call in abi_cases:
+        if isinstance(source, int):
+            member, why = effect_member(source)
+        else:
+            member, why = effect_member(carrier, raw=source)
+        ok = member is not None and member.get("call") == want_call
+        got = (f"admitted, {member.get('call')}" if member is not None
+               else f"refused: {why}")
         failed += 0 if ok else 1
         print(f"[selftest] {'PASS' if ok else 'FAIL'}  {label}\n           {got}")
     # The callee closure: `RunEffectOriginal`/`RunEffectTranslated` call the real callee on both
@@ -13234,6 +13542,39 @@ def effect_selftest():
     failed += 0 if two_ok else 1
     print(f"[selftest] {'PASS' if two_ok else 'FAIL'}  "
           f"a multi-target row emits its extra target arrays" + chr(10) + f"           {got}")
+    ret_cases = [
+        # A direct call answers with a pointer into the planted output block only when the
+        # body dereferences it (`direct_ret_block` -> bit 0x40 of direct_dynamic).  A body
+        # that just returns or adjusts EAX keeps the scalar answer grid.
+        ("a load through the returned pointer asks for the output block",
+         direct_call(push0, 0x00169143, bytes.fromhex("8b00")),
+         "admit", lambda m: m.get("direct_ret_block") is True
+         and ", 64u" in (effect_row(m) or "")),
+        ("a store through the returned pointer asks for the output block",
+         direct_call(push0, 0x00169143, bytes.fromhex("c7000100000031c0")),
+         "admit", lambda m: m.get("direct_ret_block") is True),
+        ("a returned scalar keeps the plain answer grid",
+         direct_call(push0, 0x00169143, bytes.fromhex("83c001")),
+         "admit", lambda m: m.get("direct_ret_block") is False
+         and ", 64u" not in (effect_row(m) or "")),
+        ("the last 16-byte stride of the output block is reachable",
+         direct_call(push0, 0x00169143, bytes.fromhex("8b80f00f0000")),
+         "admit", lambda m: m.get("direct_ret_block") is True),
+        ("a displacement past the output block is refused",
+         direct_call(push0, 0x00169143, bytes.fromhex("8b8000100000")),
+         "refuse", "return block displacement 0x1000"),
+    ]
+    for label, raw, verdict, want in ret_cases:
+        member, why = effect_member(carrier, raw=raw, allow_calls=True, direct=True)
+        if verdict == "admit":
+            ok = member is not None and bool(want(member))
+            got = ("admitted, block bit set" if member is not None and member.get("direct_ret_block")
+                   else ("admitted, scalar grid" if member is not None else f"refused: {why}"))
+        else:
+            ok = member is None and why is not None and want in why
+            got = f"refused: {why}" if member is None else "admitted"
+        failed += 0 if ok else 1
+        print(f"[selftest] {'PASS' if ok else 'FAIL'}  {label}\n           {got}")
     ptr_cases = [
         ("a read through a pointer loaded from self+4 is admitted",
          bytes.fromhex("8b4104 8b401c c3"), "admit",
@@ -13336,8 +13677,32 @@ def effect_selftest():
     print(f"[selftest] {'PASS' if bound_tail_ok else 'FAIL'}  "
           f"0x00160356 keeps its state fields and appends the mask"
           + chr(10) + f"           {bound_real_row[-44:] if bound_real_row else 'no row'}")
-    total = (len(cases) + len(multi_cases) + len(call_cases) + len(direct_cases)
-             + len(ptr_cases) + 6)
+    bound_hi, bound_hi_why = effect_member(
+        carrier, raw=bytes.fromhex("8b4c241833c0403bc17cfbc3"))
+    bound_hi_ok = bound_hi is not None and bound_hi.get("arg_bound_mask") == 32
+    failed += 0 if bound_hi_ok else 1
+    print(f"[selftest] {'PASS' if bound_hi_ok else 'FAIL'}  "
+          f"a counted loop can be bounded by argument word 5"
+          + chr(10) + f"           {bound_hi.get('arg_bound_mask') if bound_hi else bound_hi_why}")
+    thiscall0, thiscall0_why = effect_member(0x001882d8)
+    thiscall0_ok = (thiscall0 is None
+                    and thiscall0_why == "thiscall pops=0 args=1 needs its own stand")
+    failed += 0 if thiscall0_ok else 1
+    print(f"[selftest] {'PASS' if thiscall0_ok else 'FAIL'}  "
+          f"a bare-ret body reading ECX and a stack word is refused"
+          + chr(10) + f"           {thiscall0_why if thiscall0 is None else 'admitted'}")
+    proto_ok = (
+        effect_proto("kThiscall6", "RCF_Obj_Test") ==
+        "uint32_t __cdecl RCF_Obj_Test(uint32_t self_va, uint32_t arg1, uint32_t arg2, "
+        "uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6);"
+        and effect_proto("kStdcall6", "RCF_Obj_Test") ==
+        "uint32_t __stdcall RCF_Obj_Test(uint32_t arg1, uint32_t arg2, uint32_t arg3, "
+        "uint32_t arg4, uint32_t arg5, uint32_t arg6);")
+    failed += 0 if proto_ok else 1
+    print(f"[selftest] {'PASS' if proto_ok else 'FAIL'}  "
+          f"prototypes for the widened conventions spell every argument")
+    total = (len(cases) + len(multi_cases) + len(abi_cases) + len(call_cases)
+             + len(direct_cases) + len(ret_cases) + len(ptr_cases) + 10)
     print(f"[selftest] {'PASS' if not failed else 'FAIL'}: "
           f"{total - failed}/{total} cases")
     return 0 if not failed else 1
@@ -13365,7 +13730,7 @@ def effect_scan(allow_calls=False, direct=False):
 def effect_queue(refresh=False, direct=False):
     """The scanned queue, cached: the scan decodes every body and takes minutes."""
     path = EFFECT_DIRECT_QUEUE if direct else EFFECT_QUEUE
-    version = decode_stamp() + ("+direct-v4" if direct else "") + "+argbounds-v1"
+    version = decode_stamp() + ("+direct-v5" if direct else "") + "+argbounds-v2"
     if not refresh and path.exists():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -13421,11 +13786,14 @@ def effect_row(member):
     tail = ""
     if member.get("direct_va"):
         node = f"{nodes[0]}u" if nodes else "kEffectNoArg"
+        direct_flags = int(member.get("direct_dynamic", 0) or 0)
+        if member.get("direct_ret_block"):
+            direct_flags |= 0x40
         tail = (f", kEffectNoNode, {node}, {member['direct_va']:#010x}u, "
                 f"{member['size']}u, {member['direct_args']}u, "
                 f"{member['direct_pops']}u, {member['direct_ecx']}u, "
                 f"{member['direct_edx']}u, {member.get('direct_calls', 1)}u, "
-                f"{member.get('direct_dynamic', 0)}u")
+                f"{direct_flags}u")
         if len(nodes) > 1 or extended or multi:
             second = f"{nodes[1]}u" if len(nodes) > 1 else "kEffectNoArg"
             third = f"{nodes[2]}u" if len(nodes) > 2 else "kEffectNoArg"

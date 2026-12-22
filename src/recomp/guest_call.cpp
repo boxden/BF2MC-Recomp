@@ -32,7 +32,9 @@ constexpr size_t kSlotMask = kSlotCount - 1;
 struct Stub {
   uint32_t va;
   int args;
-  int kind;  // 0 = __thiscall, 1 = fastcall + one stack word, 2 = fastcall, no stack word
+  // 0 = __thiscall, 1 = fastcall + one stack word (caller pops), 2 = fastcall, no stack
+  // word, 3 = fastcall + `args` stack words the callee pops (`ret 4*args`)
+  int kind;
   void* entry;  // nullptr → the slot is free
 };
 
@@ -157,6 +159,43 @@ void* MakeFastcall0Stub(uint32_t va) {
   return stub;
 }
 
+// `(self, arg_edx, a1..aN)` -> guest `ECX = self`, `EDX = arg_edx`, stack words
+// `[esp+4..esp+4N]` that the guest's own `ret 4N` pops. The two register arguments are
+// loaded before any push (the pushes move ESP); each `push [esp+disp]` shifts the window
+// by four, so one displacement walks the words from the last to the first. Size is
+// 14 + 5*args bytes, which is exactly the 64-byte slot at args = 10.
+void* MakeFastcallNStub(uint32_t va, int args) {
+  auto* const stub = static_cast<uint8_t*>(AllocStub());
+  if (stub == nullptr) {
+    return nullptr;
+  }
+  size_t used = 0;
+  stub[used++] = 0x8B;  // mov ecx,[esp+4]  (self)
+  stub[used++] = 0x4C;
+  stub[used++] = 0x24;
+  stub[used++] = 0x04;
+  stub[used++] = 0x8B;  // mov edx,[esp+8]  (arg_edx)
+  stub[used++] = 0x54;
+  stub[used++] = 0x24;
+  stub[used++] = 0x08;
+  const uint8_t displacement = static_cast<uint8_t>(0x0C + 4 * (args - 1));  // aN
+  for (int i = 0; i < args; ++i) {
+    stub[used++] = 0x8B;  // mov eax,[esp + displacement]
+    stub[used++] = 0x44;
+    stub[used++] = 0x24;
+    stub[used++] = displacement;
+    stub[used++] = 0x50;  // push eax
+  }
+  stub[used++] = 0xE8;  // call va
+  const uintptr_t next = reinterpret_cast<uintptr_t>(stub) + used + 4;
+  const int32_t call_displacement = static_cast<int32_t>(static_cast<uintptr_t>(va) - next);
+  std::memcpy(stub + used, &call_displacement, sizeof(call_displacement));
+  used += 4;
+  stub[used++] = 0xC3;  // ret — the guest's `ret 4N` already cleaned its frame
+  FlushInstructionCache(GetCurrentProcess(), stub, used);
+  return stub;
+}
+
 // Answers nullptr only when the pool is exhausted, and then only after saying so: a caller that
 // ignores the null calls address 0, and that fault names nothing at all.
 void* Lookup(uint32_t va, int args, int kind) {
@@ -166,7 +205,8 @@ void* Lookup(uint32_t va, int args, int kind) {
     if (slot.entry == nullptr) {
       void* const entry = kind == 0   ? MakeStub(va, args)
                             : kind == 1 ? MakeFastcall1Stub(va)
-                                        : MakeFastcall0Stub(va);
+                            : kind == 2 ? MakeFastcall0Stub(va)
+                                        : MakeFastcallNStub(va, args);
       if (entry == nullptr) {
         break;
       }
@@ -235,6 +275,42 @@ Fastcall0Entry guest_fastcall0(uint32_t va) {
 
 Fastcall1Entry guest_fastcall1(uint32_t va) {
   return reinterpret_cast<Fastcall1Entry>(Lookup(va, 1, 1));
+}
+
+Fastcall2Entry guest_fastcall2(uint32_t va) {
+  return reinterpret_cast<Fastcall2Entry>(Lookup(va, 2, 3));
+}
+
+Fastcall3Entry guest_fastcall3(uint32_t va) {
+  return reinterpret_cast<Fastcall3Entry>(Lookup(va, 3, 3));
+}
+
+Fastcall4Entry guest_fastcall4(uint32_t va) {
+  return reinterpret_cast<Fastcall4Entry>(Lookup(va, 4, 3));
+}
+
+Fastcall5Entry guest_fastcall5(uint32_t va) {
+  return reinterpret_cast<Fastcall5Entry>(Lookup(va, 5, 3));
+}
+
+Fastcall6Entry guest_fastcall6(uint32_t va) {
+  return reinterpret_cast<Fastcall6Entry>(Lookup(va, 6, 3));
+}
+
+Fastcall7Entry guest_fastcall7(uint32_t va) {
+  return reinterpret_cast<Fastcall7Entry>(Lookup(va, 7, 3));
+}
+
+Fastcall8Entry guest_fastcall8(uint32_t va) {
+  return reinterpret_cast<Fastcall8Entry>(Lookup(va, 8, 3));
+}
+
+Fastcall9Entry guest_fastcall9(uint32_t va) {
+  return reinterpret_cast<Fastcall9Entry>(Lookup(va, 9, 3));
+}
+
+Fastcall10Entry guest_fastcall10(uint32_t va) {
+  return reinterpret_cast<Fastcall10Entry>(Lookup(va, 10, 3));
 }
 
 }  // namespace rc

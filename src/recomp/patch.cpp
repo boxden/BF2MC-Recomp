@@ -73,6 +73,34 @@ size_t EmitStackArgsStub(uint8_t* stub, size_t used, uintptr_t target, int args)
   return used;
 }
 
+// Adapter for the MSVC fastcall shape: ECX = self, EDX = first argument and `args`
+// stack words the callee pops (`ret 4*args`). The guest frame already holds the stack
+// words at `[esp+4..esp+4*args]`; each `push [esp+4*args]` shifts the window by four,
+// so the same displacement walks them from the last to the first, then EDX and ECX are
+// pushed, giving the `__cdecl(self, arg_edx, a1..aN)` translation its frame. After the
+// call the pushed words are dropped and `ret 4*args` cleans the guest's own arguments,
+// exactly like the original's epilogue. `args` <= 10 so the stub fits the 64-byte slot
+// (4*args + 13 bytes, plus the optional 11-byte counter preamble).
+size_t EmitFastcallArgsStub(uint8_t* stub, size_t used, uintptr_t target, int args) {
+  const uint8_t displacement = static_cast<uint8_t>(4 * args);
+  for (int i = 0; i < args; ++i) {
+    stub[used++] = 0xFF;  // push dword ptr [esp + 4*args]
+    stub[used++] = 0x74;
+    stub[used++] = 0x24;
+    stub[used++] = displacement;
+  }
+  stub[used++] = 0x52;  // push edx  (first argument)
+  stub[used++] = 0x51;  // push ecx  (self)
+  used = EmitCall(stub, used, target);
+  stub[used++] = 0x83;  // add esp,4*(args + 2)
+  stub[used++] = 0xC4;
+  stub[used++] = static_cast<uint8_t>(4 * (args + 2));
+  stub[used++] = 0xC2;  // ret 4*args
+  stub[used++] = static_cast<uint8_t>(4 * args);
+  stub[used++] = 0x00;
+  return used;
+}
+
 // Builds the ABI adapter in front of the C++ translation and returns its length.
 size_t BuildStub(uint8_t* stub, Abi abi, uintptr_t target, uint32_t counter_va) {
   size_t used = 0;
@@ -154,6 +182,33 @@ size_t BuildStub(uint8_t* stub, Abi abi, uintptr_t target, uint32_t counter_va) 
     stub[used++] = 0xC3;  // ret — the guest caller pops its own word
     return used;
   }
+  if (abi == Abi::kFastcall2) {
+    return EmitFastcallArgsStub(stub, used, target, 2);
+  }
+  if (abi == Abi::kFastcall3) {
+    return EmitFastcallArgsStub(stub, used, target, 3);
+  }
+  if (abi == Abi::kFastcall4) {
+    return EmitFastcallArgsStub(stub, used, target, 4);
+  }
+  if (abi == Abi::kFastcall5) {
+    return EmitFastcallArgsStub(stub, used, target, 5);
+  }
+  if (abi == Abi::kFastcall6) {
+    return EmitFastcallArgsStub(stub, used, target, 6);
+  }
+  if (abi == Abi::kFastcall7) {
+    return EmitFastcallArgsStub(stub, used, target, 7);
+  }
+  if (abi == Abi::kFastcall8) {
+    return EmitFastcallArgsStub(stub, used, target, 8);
+  }
+  if (abi == Abi::kFastcall9) {
+    return EmitFastcallArgsStub(stub, used, target, 9);
+  }
+  if (abi == Abi::kFastcall10) {
+    return EmitFastcallArgsStub(stub, used, target, 10);
+  }
   // kCdecl, kStdcall and kThiscall0 already have their arguments where the C++ callee
   // wants them (stack, or ECX only), so the jump alone is the whole adapter.
   EmitJump(stub + used, target);
@@ -188,6 +243,24 @@ const char* AbiName(Abi abi) {
       return "stdcall";
     case Abi::kFastcall1:
       return "fastcall1";
+    case Abi::kFastcall2:
+      return "fastcall2";
+    case Abi::kFastcall3:
+      return "fastcall3";
+    case Abi::kFastcall4:
+      return "fastcall4";
+    case Abi::kFastcall5:
+      return "fastcall5";
+    case Abi::kFastcall6:
+      return "fastcall6";
+    case Abi::kFastcall7:
+      return "fastcall7";
+    case Abi::kFastcall8:
+      return "fastcall8";
+    case Abi::kFastcall9:
+      return "fastcall9";
+    case Abi::kFastcall10:
+      return "fastcall10";
     case Abi::kCdecl:
     default:
       return "cdecl";

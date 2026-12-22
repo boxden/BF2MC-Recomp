@@ -22,6 +22,13 @@
 //                    the two registers under it, calls the translation, drops the
 //                    three words it pushed and returns plain: the guest caller
 //                    then pops the word it left, exactly as before.
+//   * `kFastcall2..10` — the MSVC fastcall member shape: ECX = this, EDX = first
+//                    argument and N stack words the callee pops (`ret 4N`). The
+//                    `__cdecl` translation takes `(self, arg_edx, a1..aN)`; the
+//                    stub pushes the stack words from the last to the first, then
+//                    EDX and ECX, calls the translation, drops the words it pushed
+//                    and returns with `ret 4N`, cleaning the guest frame the same
+//                    way the original epilogue did (EV-7065).
 //
 // The patch is installed only when the image bytes still match the recorded
 // CRC-32 of the original, and the overwritten bytes are kept so `restore()` can

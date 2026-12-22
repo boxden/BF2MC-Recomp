@@ -62,12 +62,14 @@ def _known():
 
 
 def volatile_after_call_refusal(lines):
-    """Refuse a draft that reads a volatile register the call does not return.
+    """Refuse a draft that reads a volatile register its call did not return.
 
-    ``draftbody`` models only the EAX return of a direct call; ECX and EDX are
-    clobbered by the guest call and the high half of a 64-bit EDX:EAX return is
-    not carried. A body that reads either before writing it would silently use
-    the local zero (0x00121860 and 0x0017da2c are the measured examples).
+    ``draftbody`` models the full EDX:EAX return of direct cdecl/stdcall and slot
+    calls through ``uint64_t call_res_N``, so both registers are valid inputs once
+    the generated lines assign them. ECX is always clobbered and thiscall/fastcall
+    wrappers still return only EAX, so a body that reads either before the draft
+    writes it would silently use the local zero. The check stays conservative:
+    it accepts only a register the rendered body assigns after the call.
     """
     active = False
     assigned = {}
@@ -163,6 +165,35 @@ def load_queue(path=QUEUE):
         va = int(va, 16) if isinstance(va, str) else int(va)
         out.append({**row, "va": va})
     return out
+
+
+def load_effect_rows():
+    """Union of the call-free and direct-call Effect queues.
+
+    The ready queue holds different populations; `gen_simple`'s capacity dry-run
+    draws from these two caches, and `scan_one` already knows the direct and
+    calls/nocall routes. Duplicate VAs are kept once in favor of the direct row.
+    """
+    rows = []
+    seen = set()
+    for direct in (True, False):
+        result, error = A.effect_queue(direct=direct)
+        if error:
+            raise RuntimeError(f"effect queue (direct={direct}): {error}")
+        for row in result[0] or []:
+            va = row["va"]
+            va = int(va, 16) if isinstance(va, str) else int(va)
+            if va in seen:
+                continue
+            seen.add(va)
+            rows.append({
+                "va": va,
+                "size": int(row.get("size", 0)),
+                "callers": int(row.get("callers", 0)),
+                "tier": "EFFECT-DIRECT" if direct else "EFFECT",
+                "pattern": "effect",
+            })
+    return rows
 
 
 def parse_vas(values):
@@ -271,12 +302,12 @@ def scan_many(vas, workers_count=None):
 # plan
 # ---------------------------------------------------------------------------------------
 def cmd_plan(args):
-    rows = load_queue(args.queue)
+    rows = load_effect_rows() if args.source == "effect" else load_queue(args.queue)
     selected = select_rows(rows, args, default_limit=0)
     if not selected:
-        print("[draftwave] no ready-queue rows match the selection")
+        print(f"[draftwave] no {args.source} rows match the selection")
         return 1
-    print(f"[draftwave] scanning {len(selected)} ready row(s) with "
+    print(f"[draftwave] scanning {len(selected)} {args.source} row(s) with "
           f"{args.workers or 'default'} worker(s)")
     results = scan_many([r["va"] for r in selected], args.workers)
     accepted = [r for r in results if r["status"] == "accepted"]
@@ -560,7 +591,7 @@ def cmd_apply(args):
         wanted = [int(row["va"], 16) if isinstance(row["va"], str) else int(row["va"])
                   for row in plan.get("accepted", [])]
     else:
-        rows = load_queue(args.queue)
+        rows = load_effect_rows() if args.source == "effect" else load_queue(args.queue)
         wanted = [row["va"] for row in select_rows(rows, args, DEFAULT_APPLY_LIMIT)]
     if args.only:
         explicit = parse_vas(args.only)
@@ -832,6 +863,8 @@ def main(argv=None):
 
     def common(p):
         p.add_argument("--queue", default=str(QUEUE), help="ready queue JSON")
+        p.add_argument("--source", choices=("ready", "effect"), default="ready",
+                       help="ready queue JSON or the call-free+direct Effect caches")
         p.add_argument("--tier", help="only T1/T2/... (comma separated)")
         p.add_argument("--pattern", help="only ready-queue pattern (comma separated)")
         p.add_argument("--min-size", type=int, default=0)
