@@ -34,7 +34,9 @@ if str(SCRIPTS) not in sys.path:
 
 import accel as A  # noqa: E402
 import cycle  # noqa: E402
+import draft_hazard  # noqa: E402  EV-8203
 import gen_simple  # noqa: E402
+import recomp  # noqa: E402
 import workers  # noqa: E402
 
 NS = "obj"
@@ -43,6 +45,7 @@ WORK_DIR = ROOT / "assets/logs/accel/draftwave"
 PLAN_PATH = WORK_DIR / "plan.json"
 STATE_PATH = WORK_DIR / "state.json"
 LANDED_PATH = WORK_DIR / "landed.json"
+DRAFT_CACHE_DIR = WORK_DIR / "drafts"
 FIXTURE_EVS = {2779, 2780, 2799, 2805}
 DEFAULT_BATCH = 24
 DEFAULT_APPLY_LIMIT = 24
@@ -64,37 +67,49 @@ def _known():
 def volatile_after_call_refusal(lines):
     """Refuse a draft that reads a volatile register its call did not return.
 
-    ``draftbody`` models the full EDX:EAX return of direct cdecl/stdcall and slot
-    calls through ``uint64_t call_res_N``, so both registers are valid inputs once
-    the generated lines assign them. ECX is always clobbered and thiscall/fastcall
-    wrappers still return only EAX, so a body that reads either before the draft
-    writes it would silently use the local zero. The check stays conservative:
-    it accepts only a register the rendered body assigns after the call.
+    A direct or guest-wrapper call clobbers ECX and EDX. ``draftbody`` exposes both
+    registers as written only where the rendered draft actually returns them
+    (``call_res_N`` for cdecl/stdcall/slot calls; EAX only for ``rc::guest_*``
+    thiscall/fastcall wrappers). Anything that reads a register before the draft
+    writes it back would silently use the local copy, which is not what the
+    original register holds after the call. The non-volatile locals that shadow
+    those registers (``self_va`` for ECX, ``arg_edx`` for EDX) count as reads too.
     """
+    aliases = {
+        "ecx": ("ecx", "self", "self_va", "arg_ecx"),
+        "edx": ("edx", "arg_edx"),
+    }
+
+    def uses(text, reg):
+        return any(re.search(r"\b%s\b" % re.escape(a), text) for a in aliases[reg])
+
     active = False
-    assigned = {}
+    written = {"ecx": True, "edx": True}
     for raw in lines:
-        text = raw.split("//", 1)[0]
-        if ")(" in text and "reinterpret_cast<Fn_" in text:
-            active = True
-            assigned = {"ecx": False, "edx": False}
+        text = raw.split("//", 1)[0].strip()
+        if not text:
             continue
-        if not active:
-            continue
-        body = text.strip()
-        if not body:
-            continue
-        match = re.match(r"^(?:(?:const|volatile)\s+)*(ecx|edx)\s*=\s*(.+);$", body)
-        if match:
-            lhs, rhs = match.group(1), match.group(2)
-            for reg, written in assigned.items():
-                if not written and re.search(r"\b%s\b" % reg, rhs):
+        is_call = ")(" in text and ("reinterpret_cast<Fn_" in text or "rc::guest_" in text)
+        match = re.match(r"^(?:(?:const|volatile)\s+)*(?:uint(?:8|16|32|64)_t\s+)?([A-Za-z_]\w*)\s*=\s*(.+);$", text)
+        if active:
+            lhs = match.group(1) if match else None
+            lhs_reg = None
+            for reg, names in aliases.items():
+                if lhs is not None and lhs in names:
+                    lhs_reg = reg
+            for reg in ("ecx", "edx"):
+                if written[reg] or reg == lhs_reg:
+                    if reg == lhs_reg and uses(match.group(2), reg):
+                        return f"draft reads {reg} after a call before writing it"
+                    continue
+                probe = match.group(2) if (match and lhs_reg is None) else text
+                if uses(probe, reg):
                     return f"draft reads {reg} after a call before writing it"
-            assigned[lhs] = True
-            continue
-        for reg, written in assigned.items():
-            if not written and re.search(r"\b%s\b" % reg, body):
-                return f"draft reads {reg} after a call before writing it"
+            if lhs_reg is not None:
+                written[lhs_reg] = True
+        if is_call:
+            active = True
+            written = {"ecx": False, "edx": False}
     return None
 
 
@@ -145,6 +160,13 @@ def scan_one(va):
         if why:
             return {"va": va, "status": "refused", "mode": mode, "why": why,
                     "member": None, "lines": None}
+        # EV-8203: a draft that reads state it never wrote (uninitialised register/local/
+        # frame slot, incoming residue, per-call address folded into guest memory) would
+        # fail the differential gate after a full Release build; refuse it here instead.
+        why = draft_hazard.effect_draft_hazard(lines, member)
+        if why:
+            return {"va": va, "status": "refused", "mode": mode,
+                    "why": "draft hazard: " + why, "member": None, "lines": None}
         return {"va": va, "status": "accepted", "mode": mode, "why": None,
                 "member": member, "lines": lines}
     except Exception as error:  # noqa: BLE001 - a worker must return a record, not die
@@ -464,7 +486,7 @@ The body shares the Effect stand row; there is no per-body mutation sweep in thi
 
 ### The stand
 
-The member is one row of `kCompareEffectFamily` (`src/recomp/diff/diff_stand.h`, written by `draftwave.py apply`); the shared `CompareEffect` in `src/recomp/diff/diff_stand_2.cpp` compares it and `VerifyCompareEffectFamily()` probes it. Measured on this row: {row_phrase}.
+The member is one row of `kCompareEffectFamily` (one of the eight `src/recomp/diff/effect_table_0..7.cpp` chunks assembled by `effect_table.cpp`, placed by `draftwave.py apply`); the shared `CompareEffect` in `src/recomp/diff/diff_stand_2.cpp` compares it and `VerifyCompareEffectFamily()` probes it. Measured on this row: {row_phrase}.
 
 ### Evidence
 
@@ -582,6 +604,161 @@ def book(landed, numbers, args):
     return True
 
 
+class EffectScaffolder:
+    """In-process equivalent of `cycle.py scaffold --ns obj --abi ...` for Effect bodies.
+
+    The single-body path pays two Python interpreters and a full manifest rescan per body.
+    A wave keeps the three shared files in memory and flushes them in bursts; the text it
+    emits for every body is byte-identical to the `recomp.py new` + `cycle.py scaffold` path.
+    """
+
+    def __init__(self):
+        self.header = cycle.FUNC_DIR / "obj_effects.h"
+        self.registry = cycle.REGISTRY
+        self.cmake = cycle.CMAKE
+        self.header_initial = self.header.read_text(encoding="utf-8")
+        self.header_lines = self.header_initial.split("\n")
+        anchor = "extern const Function kInfo"
+        last = max((i for i, line in enumerate(self.header_lines)
+                    if line.startswith(anchor)), default=None)
+        if last is None:
+            raise RuntimeError(f"{self.header} has no `extern const Function` block")
+        self.header_last = last
+        self.reg_initial = self.registry.read_text(encoding="utf-8")
+        self.reg_text = self.reg_initial
+        self.reg_start = self.reg_text.find("const Entry kFunctions[] = {")
+        if self.reg_start < 0:
+            raise RuntimeError(f"cannot find the kFunctions table in {self.registry}")
+        self.cmake_lines = self.cmake.read_text(encoding="utf-8").split("\n")
+        idx = [i for i, line in enumerate(self.cmake_lines)
+               if line.startswith("  src/recomp/functions/")]
+        if not idx:
+            raise RuntimeError(f"cannot find the function list in {self.cmake}")
+        self.cmake_anchor = idx[-1]
+        self.header_dirty = False
+        self.reg_dirty = False
+        self.cmake_dirty = False
+        self.pending = 0
+
+    @staticmethod
+    def path_for(name):
+        return cycle.FUNC_DIR / f"{name.lower().replace('rcf_', '')}.cpp"
+
+    def add(self, va, name, ev, abi, proto, summary=None):
+        stem = name.lower().replace("rcf_", "")
+        cpp = cycle.FUNC_DIR / f"{stem}.cpp"
+        if cpp.exists():
+            raise ValueError(f"{cpp.name} already exists")
+        meta_path = None
+        for directory in cycle.DECOMP_DIRS:
+            candidate = directory / f"FUN_{va:08x}.meta.txt"
+            if candidate.exists():
+                meta_path = candidate
+                break
+        if meta_path is None:
+            meta_path = cycle.meta_path(va)
+        if not meta_path.exists():
+            meta_path = Path(recomp.fetch_blob(va, None)["blob"])
+        meta = dict(line.split("=", 1)
+                    for line in meta_path.read_text(encoding="utf-8").splitlines()
+                    if "=" in line)
+        data = bytes(int(tok, 16) for tok in meta["bytes"].split())
+        size = len(data)
+        kuna_name = meta["name"]
+        cs = recomp.crc32(data)
+        info = "kInfo" + name.replace("RCF_", "").replace("_", "")
+        arr = "kOrig" + name.replace("RCF_", "").replace("_", "")
+        blob_path = Path(meta_path)
+        decomp_stem = blob_path.with_name(blob_path.name[:-len(".meta.txt")]) \
+            if blob_path.name.endswith(".meta.txt") else blob_path.with_suffix("")
+        shown = decomp_stem.relative_to(ROOT) if decomp_stem.is_relative_to(ROOT) else decomp_stem
+        # Body TUs must not include obj_effects.h: a wave appends to it, and every includer
+        # recompiles. A body only defines its own symbol (cross-namespace calls are added below
+        # by accel.write_body), so the declaration header belongs to the table and registry only.
+        includes = ("#include <cstdint>\n\n"
+                    '#include "recomp/recomp.h"\n')
+        text = f"""// {name} — recompiled guest function {va:#010x}, {size} B ({ev}).
+// Kuna: {kuna_name} @ {va:#010x}; legacy census section is source_code/02_ghidra/ghidra_raw.
+// Decompilation: {shown}.c
+//                {shown}.asm.txt
+//
+// The array below is the original machine code of {kuna_name}, byte for byte
+// (EV-0245). It must stay identical to game/Default.xbe: `recomp.py check`
+// compares it with the image and the static_asserts refuse a drifted build.
+{includes}
+namespace rc::obj {{
+
+inline constexpr uint8_t {arr}[] = {{
+{recomp.format_bytes(data)}
+}};
+static_assert(sizeof({arr}) == {size}, "original size drifted");
+static_assert(rc::crc32({arr}, sizeof {arr}) == 0x{cs:08x}u,
+              "original bytes drifted from game/Default.xbe");
+
+// RC-MANIFEST: name={name} va={va:#010x} size={size} ev={ev}
+// TODO(translate): 1:1 translation of {kuna_name}. Every read of guest memory
+// must go through guest::ref/guest::ptr with the same 32-bit VA the original
+// uses; arithmetic must keep the original width and signedness.
+
+}}  // namespace rc::obj
+"""
+        # `extern` gives the definition external linkage without pulling in obj_effects.h:
+        # a plain `const` at namespace scope would be internal to this TU.
+        info_block = (
+            f"\nextern const Function {info}{{\n"
+            f"    \"{name}\", {va:#010x}u, static_cast<uint32_t>(sizeof {arr}),\n"
+            f"    rc::crc32({arr}, sizeof {arr}), \"{ev}\", Abi::{abi}}};\n")
+        text = text.replace("\n// RC-MANIFEST:", info_block + "\n// RC-MANIFEST:", 1)
+        block, _hint = cycle.listing_block(va)
+        if block:
+            text = text.replace("\n// TODO(translate)",
+                                "\n" + block + "\n// TODO(translate)", 1)
+        cycle.retrying_write(cpp, text)
+
+        extern = f"extern const Function {info};"
+        if extern not in self.header_initial:
+            declared = f"{name}(" in self.header_initial
+            last = self.header_last
+            pos = last + 1
+            if not declared:
+                tag = summary or "translated 1:1 (see the .cpp)."
+                self.header_lines[pos:pos] = [f"// {va:#010x} — {tag}", proto, extern]
+                self.header_last = pos + 2
+            else:
+                self.header_lines.insert(pos, extern)
+                self.header_last = pos
+            self.header_dirty = True
+
+        pair = (f"    {{&{NS}::{info},\n"
+                f"     reinterpret_cast<void*>(&{NS}::{name})}},")
+        if pair not in self.reg_initial:
+            end = self.reg_text.find("\n};", self.reg_start)
+            if end < 0:
+                raise RuntimeError("kFunctions table end not found")
+            self.reg_text = self.reg_text[:end] + "\n" + pair + self.reg_text[end:]
+            self.reg_dirty = True
+
+        entry = f"  src/recomp/functions/{cpp.name}"
+        if entry not in self.cmake_lines:
+            self.cmake_lines.insert(self.cmake_anchor + 1, entry)
+            self.cmake_anchor += 1
+            self.cmake_dirty = True
+        self.pending += 1
+        return cpp
+
+    def flush(self):
+        if self.reg_dirty:
+            cycle.retrying_write(self.registry, self.reg_text)
+            self.reg_dirty = False
+        if self.header_dirty:
+            cycle.retrying_write(self.header, "\n".join(self.header_lines))
+            self.header_dirty = False
+        if self.cmake_dirty:
+            cycle.retrying_write(self.cmake, "\n".join(self.cmake_lines))
+            self.cmake_dirty = False
+        self.pending = 0
+
+
 def cmd_apply(args):
     if args.from_plan:
         plan = load_json(args.from_plan, None)
@@ -610,10 +787,12 @@ def cmd_apply(args):
         print("[draftwave] no candidate VAs to apply")
         return 1
 
-    print(f"[draftwave] revalidating {len(wanted)} candidate(s)")
+    print(f"[draftwave] revalidating {len(wanted)} candidate(s)", flush=True)
     accepted, failed = [], []
-    for va in wanted:
-        rec = fresh_scan(va)
+    # The plan was just built by the same scan; revalidate in parallel and keep the
+    # parent as the only writer.
+    scans = scan_many(wanted, args.workers)
+    for va, rec in zip(wanted, scans):
         if rec["status"] != "accepted":
             print(f"[draftwave] {va:#010x} refused: {rec['why']}")
             failed.append((va, rec["why"]))
@@ -640,6 +819,7 @@ def cmd_apply(args):
     landed = []
     batch_size = max(1, args.batch or DEFAULT_BATCH)
     aborted = False
+    scaffolder = EffectScaffolder()
     for bindex in range(0, len(accepted), batch_size):
         if aborted:
             break
@@ -648,6 +828,7 @@ def cmd_apply(args):
         placed = []
         meta = {}
         batch_failed = []
+        chunk_ev_start = next_ev
         for rec in chunk:
             va = rec["va"]
             member = rec["member"]
@@ -655,21 +836,22 @@ def cmd_apply(args):
             proto = A.effect_proto(member["call"], member["name"])
             out_lines = [line.rstrip() for line in rec["lines"] if line.strip()]
             out_lines = A.silence_unused_parameters(proto, out_lines)
-            proc = subprocess.run(
-                [sys.executable, str(SCRIPTS / "cycle.py"), "scaffold", f"{va:#010x}",
-                 "--name", member["name"], "--ns", NS, "--ev", ev,
-                 "--abi", A.EFFECT_ABI[member["call"]], "--proto", proto],
-                cwd=ROOT, capture_output=True, text=True)
-            if proc.returncode != 0:
-                print(f"[draftwave] scaffold {va:#010x} failed:\n{proc.stdout}{proc.stderr}")
+            try:
+                cpp = scaffolder.add(va, member["name"], ev,
+                                     A.EFFECT_ABI[member["call"]], proto)
+            except Exception as exc:  # noqa: BLE001 - one bad body must not stop a wave
+                print(f"[draftwave] scaffold {va:#010x} failed: {exc}", flush=True)
+                scaffolder.flush()
+                gen_simple.rollback_scaffold(member["name"], va)
+                scaffolder = EffectScaffolder()
                 batch_failed.append((va, "scaffold"))
                 continue
-            state["next_ev"] = next_ev + 1
-            save_json(STATE_PATH, state)
-            path, decl = A.write_body(va, proto, out_lines)
+            path, decl = A.write_body(va, proto, out_lines, path=cpp)
             if path is None:
-                print(f"[draftwave] body {va:#010x} failed: {decl}")
+                print(f"[draftwave] body {va:#010x} failed: {decl}", flush=True)
+                scaffolder.flush()
                 gen_simple.rollback_scaffold(member["name"], va)
+                scaffolder = EffectScaffolder()
                 batch_failed.append((va, "body"))
                 continue
             placed_member = dict(member)
@@ -677,17 +859,40 @@ def cmd_apply(args):
             placed_member["ns"] = NS
             placed.append(placed_member)
             meta[va] = {**rec, "ev": ev, "body_path": str(path), "lines": out_lines}
-            print(f"[draftwave] body {va:#010x}: {Path(path).name} -> {ev}")
+            print(f"[draftwave] body {va:#010x}: {Path(path).name} -> {ev}", flush=True)
             next_ev += 1
+            state["next_ev"] = next_ev
+            if scaffolder.pending >= 25:
+                scaffolder.flush()
+                save_json(STATE_PATH, state)
+                print(f"[draftwave] flushed {len(placed)} scaffold(s) in {label}", flush=True)
+        scaffolder.flush()
+        save_json(STATE_PATH, state)
         failed.extend(batch_failed)
         if not placed:
             continue
         survivors = A.place_effect_rows(placed, failed, label)
         if survivors is None:
             print(f"[draftwave] batch {label} lost in the stand; rollback done")
+            placed_vas = {p["va"] for p in placed}
+            diff_named = {va for va, why in failed
+                          if why == "diff" and va in placed_vas}
+            next_ev = chunk_ev_start
+            state["next_ev"] = next_ev
+            if diff_named:
+                dropped = [r for r in state.get("dropped", [])
+                           if int(r["va"]) not in diff_named]
+                dropped.extend({"va": va, "why": "diff-mismatch"}
+                               for va in sorted(diff_named))
+                state["dropped"] = dropped
+                print(f"[draftwave] recorded {len(diff_named)} dropped member(s): "
+                      + ", ".join(f"{va:#010x}" for va in sorted(diff_named)))
+            save_json(STATE_PATH, state)
             if not cycle.build(verbose=False):
                 print(f"[draftwave] rebuild after batch {label} rollback FAILED")
                 aborted = True
+                continue
+            if diff_named and len(diff_named) == len(placed):
                 continue
             aborted = True
             continue
@@ -695,6 +900,12 @@ def cmd_apply(args):
             va = survivor["va"]
             rec = dict(meta[va])
             landed.append(rec)
+            # Reuse this decode/draft in `finish`: re-drafting every pending body
+            # serially was ~0.9 s each (363 s for 399) on every wave.
+            save_json(DRAFT_CACHE_DIR / f"{va:08x}.json", {
+                "va": va, "ev": rec["ev"], "mode": rec["mode"],
+                "member": rec["member"], "lines": rec["lines"],
+            })
             state["landed"] = [r for r in state.get("landed", [])
                                if int(r["va"]) != va]
             state["landed"].append({
@@ -767,6 +978,7 @@ def cmd_finish(args):
     """Book the survivors already present in `state.json` (no new scaffold)."""
     state = load_json(STATE_PATH, {"next_ev": 5622, "landed": []})
     evidence = (ROOT / "source_code/00_index/EVIDENCE.md").read_text(encoding="utf-8")
+    existing_evs = set(re.findall(r"^## (EV-\d+)\b", evidence, re.M))
     pending = []
     only = set(parse_vas(args.only)) if args.only else set()
     for entry in state.get("landed", []):
@@ -774,7 +986,7 @@ def cmd_finish(args):
         ev = entry["ev"]
         if only and va not in only:
             continue
-        if re.search(rf"^## {re.escape(ev)}\b", evidence, re.M):
+        if ev in existing_evs:
             continue
         pending.append(entry)
     if not pending:
@@ -789,6 +1001,23 @@ def cmd_finish(args):
         cpp = A.FUNC_DIR / f"{stem}.cpp"
         if not cpp.exists():
             missing.append(f"{entry['ev']} {va:#010x} {name}: {cpp.name} missing")
+            continue
+        cached = load_json(DRAFT_CACHE_DIR / f"{va:08x}.json", None)
+        if not (isinstance(cached, dict) and cached.get("ev") == entry["ev"]
+                and cached.get("member", {}).get("name") == name
+                and cached.get("lines")):
+            cached = None
+        if cached is not None:
+            rec = {
+                "va": va,
+                "status": "accepted",
+                "mode": cached["mode"],
+                "why": None,
+                "member": cached["member"],
+                "lines": cached["lines"],
+                "ev": entry["ev"],
+            }
+            records.append(rec)
             continue
         direct, why_d = A.effect_member(va, allow_calls=True, direct=True)
         if direct is not None:

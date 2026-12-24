@@ -267,18 +267,31 @@ def cmd_diff(args) -> int:
         print(f"error: BFMC_DIFF_TIMEOUT must be a positive number, got {raw_timeout!r}",
               file=sys.stderr)
         return 2
-    proc = subprocess.Popen([str(exe), "--recomp-diff", "--log", str(log)], cwd=ROOT)
+    # The exe's stdout carries the per-group verdicts and the MISMATCH lines that the
+    # callers attribute to a body; capture it and echo it so both a terminal and a
+    # wrapper (cycle.run_diff) see the same bytes.
+    proc = subprocess.Popen([str(exe), "--recomp-diff", "--log", str(log)], cwd=ROOT,
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        return proc.wait(timeout=timeout)
+        stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         cycle.kill_tree(proc.pid)
         try:
-            proc.wait(timeout=15)
+            stdout, stderr = proc.communicate(timeout=15)
         except subprocess.TimeoutExpired:
             proc.kill()
+            stdout, stderr = "", ""
+        sys.stdout.write(stdout)
+        sys.stdout.flush()
+        sys.stderr.write(stderr)
         print(f"error: differential stand timed out after {timeout:g}s; "
               f"process tree {proc.pid} was killed", file=sys.stderr)
         return 124
+    sys.stdout.write(stdout)
+    sys.stdout.flush()
+    sys.stderr.write(stderr)
+    sys.stderr.flush()
+    return proc.returncode
 
 
 def cmd_list(args) -> int:

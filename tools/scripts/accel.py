@@ -169,24 +169,39 @@ def stand_header(core=None):
     return (header, read_text(header)) if header.exists() else None
 
 
-def effect_table_path(core=None):
-    """The stand part that carries `kCompareEffectFamily`.
+def effect_table_parts(core=None):
+    """Every translation unit or file that carries Effect member rows.
 
-    `standsplit.py` moves a shared fixture out of `diff.cpp`, so on a split tree the effect rows
-    are appended to `diff_stand.h` and only a monolithic tree still keeps the table in `diff.cpp`.
-    Reading `diff.cpp` unconditionally ended a wave with `ValueError: substring not found`
-    *after* nine members had already been scaffolded, written and registered (EV-5335), which
-    left the tree half-applied; the caller now asks the tree where the table is.
+    EV-8228: on the split tree the rows live in eight static chunks `effect_table_0..7.cpp`
+    next to the `effect_table.cpp` assembler, so adding a row recompiles only one small
+    chunk. A monolithic tree still keeps the table in `diff.cpp`; the older split layout had it
+    inline in `diff_stand.h`. The caller asks the tree where the table is.
     """
+    core_path = Path(core) if core else DIFF_CPP
     header = stand_header(core)
-    for path in [Path(core) if core else DIFF_CPP] + ([header[0]] if header else []):
+    directory = core_path.parent
+    chunks = sorted(directory.glob("effect_table_[0-9]*.cpp"))
+    chunks = [path for path in chunks
+              if re.search(r"(?m)^\s*(?:static\s+)?const EffectMember kCompareEffectFamily_\d+\[\] = \{",
+                           read_text(path))]
+    if chunks:
+        return chunks
+    candidates = [core_path, directory / "effect_table.cpp"]
+    if header:
+        candidates.append(header[0])
+    for path in candidates:
         try:
             if EFFECT_TABLE in read_text(path):
-                return path
+                return [path]
         except OSError:
             continue
-    raise SystemExit(f"[effect] no effect table in diff.cpp or diff_stand.h -- "
-                     f"run standsplit.py --check")
+    raise SystemExit(f"[effect] no effect table in diff.cpp, effect_table.cpp, "
+                     f"effect_table_*.cpp or diff_stand.h -- run standsplit.py --check")
+
+
+def effect_table_path(core=None):
+    """The primary file that carries the table (the first chunk on a split tree)."""
+    return effect_table_parts(core)[0]
 
 
 def shard_units(text):
@@ -2411,6 +2426,9 @@ def abi_memo_clear():
     """Forget every memoised answer and re-read `BFMC_ABI_MEMO` on the next call."""
     global _ABI_MEMO_ON
     _ABI_MEMO.clear()
+    _ABI_MEMO_TAINTED.clear()
+    _ABI_MEMO_FRAMES.clear()
+    _ABI_ROOT_MEMO.clear()
     _ABI_MEMO_ON = None
 
 
@@ -2421,6 +2439,62 @@ def abi_memo_stats():
 
 _ABI_MEMO_HITS = {"n": 0}
 _ABI_MEMO_MISSES = {"n": 0}
+# One frame per in-flight `abi` miss: `[tainted]`.  A walk is tainted when it skips a direct
+# callee that is an ancestor on the `_CFG_ACTIVE` stack: the skipped call reads as unknown,
+# so the answer depends on which ancestors happened to be active.  A tainted answer may be
+# reused by siblings during the same outer walk, but it is evicted when that walk returns,
+# so it never poisons a later top-level query.
+_ABI_MEMO_FRAMES = []
+_ABI_MEMO_TAINTED = set()
+
+# Every process that asks for a top-level `guest_abi` pays the recursive CFG walk once; the
+# stand waves ask about the same thousand bodies from `plan`, `apply`, `draftbody` and
+# `effect_queue`, so the settled outermost answer is also kept on disk.  Only a change to the
+# walk itself may change an answer, hence the manual version.  `BFMC_ABI_DISK=0` disables it.
+_ABI_ROOT_CACHE_VERSION = "abi-root-v1"
+_ABI_ROOT_MEMO = {}
+
+
+def _abi_root_cache_path(va):
+    return ROOT / "assets" / "logs" / "accel" / "cache" / "abi-roots" / _ABI_ROOT_CACHE_VERSION / f"{int(va) & 0xffffffff:08x}.json"
+
+
+def _abi_root_cache_get(va):
+    key = int(va) & 0xffffffff
+    if key in _ABI_ROOT_MEMO:
+        return True, _ABI_ROOT_MEMO[key]
+    if os.environ.get("BFMC_ABI_DISK", "1") in ("0", "", "no", "off"):
+        return False, None
+    try:
+        data = json.loads(_abi_root_cache_path(key).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, None
+    if not isinstance(data, dict) or data.get("version") != _ABI_ROOT_CACHE_VERSION:
+        return False, None
+    answer = data.get("answer")
+    _ABI_ROOT_MEMO[key] = answer
+    return True, answer
+
+
+def _abi_root_cache_put(va, answer):
+    key = int(va) & 0xffffffff
+    _ABI_ROOT_MEMO[key] = answer
+    if os.environ.get("BFMC_ABI_DISK", "1") in ("0", "", "no", "off"):
+        return
+    path = _abi_root_cache_path(key)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"version": _ABI_ROOT_CACHE_VERSION, "answer": answer},
+                                  sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _abi_memo_mark_tainted():
+    if _ABI_MEMO_FRAMES:
+        _ABI_MEMO_FRAMES[-1][0] = True
 
 
 def _abi_memo(kind, va, miss):
@@ -2440,10 +2514,32 @@ def _abi_memo(kind, va, miss):
         return miss(va)
     else:
         _ABI_MEMO_HITS["n"] += 1
+        if key in _ABI_MEMO_TAINTED:
+            _abi_memo_mark_tainted()
         return answer
-    answer = miss(va)
+    if kind != "abi":
+        answer = miss(va)
+        _ABI_MEMO[key] = answer
+        _ABI_MEMO_MISSES["n"] += 1
+        return answer
+    _ABI_MEMO_FRAMES.append([False])
+    try:
+        answer = miss(va)
+        tainted = _ABI_MEMO_FRAMES[-1][0]
+    finally:
+        _ABI_MEMO_FRAMES.pop()
     _ABI_MEMO[key] = answer
     _ABI_MEMO_MISSES["n"] += 1
+    if tainted:
+        _ABI_MEMO_TAINTED.add(key)
+        if _ABI_MEMO_FRAMES:
+            _ABI_MEMO_FRAMES[-1][0] = True
+        else:
+            # The outermost query is done: every tainted answer was computed with a set of
+            # ancestors that no longer holds, so drop all of them together.
+            for k in _ABI_MEMO_TAINTED:
+                _ABI_MEMO.pop(k, None)
+            _ABI_MEMO_TAINTED.clear()
     return answer
 
 
@@ -2908,9 +3004,11 @@ def _cfg_abi_walk(va):
                 target = None
                 if ops and ops[0].type == op_imm:
                     target = ops[0].imm & 0xFFFFFFFF
-                if target and target != va and target not in _CFG_ACTIVE \
-                        and _cfg_body_size(target):
-                    callee = _abi_memo("abi", target, _cfg_abi)
+                if target and target != va:
+                    if target not in _CFG_ACTIVE and _cfg_body_size(target):
+                        callee = _abi_memo("abi", target, _cfg_abi)
+                    elif target in _CFG_ACTIVE:
+                        _abi_memo_mark_tainted()
                 esp_at_call = esp_off
                 if callee is not None:
                     slot_use = 0
@@ -2998,8 +3096,12 @@ def _cfg_abi_walk(va):
                         hit = read_mask & live
                         if hit:
                             used |= _reg_full_of(hit)
-                            live &= ~_reg_full_of(hit)
-                        live &= ~_reg_full_of(write_mask)
+                        written_bits = _reg_full_of(write_mask)
+                        live &= ~written_bits
+                        if hit:
+                            # EV-8203: a written register that consumed a value derived from an
+                            # incoming register carries that derivation (add ecx, 0x28; mov eax, ecx).
+                            live |= written_bits
             elif mnemonic == "mov" and len(ops) == 2 and ops[0].type == op_reg \
                     and ops[1].type == op_reg and ops[0].reg == ops[1].reg:
                 pass                    # mov ecx,ecx is a dialect no-op
@@ -3018,8 +3120,12 @@ def _cfg_abi_walk(va):
                 hit = read_mask & live
                 if hit:
                     used |= _reg_full_of(hit)
-                    live &= ~_reg_full_of(hit)
-                live &= ~_reg_full_of(write_mask)
+                written_bits = _reg_full_of(write_mask)
+                live &= ~written_bits
+                if hit:
+                    # EV-8203: reading the register no longer loses its origin, and a written
+                    # register that consumed a derived value carries the derivation forward.
+                    live |= written_bits
 
             # ---- stack offsets and memory operands -------------------------
             mem_esp = esp_off
@@ -3175,7 +3281,9 @@ def _cfg_abi_walk(va):
                     pushed = 0
                     if len(ops) == 1 and ops[0].type == op_reg:
                         pname = insn.reg_name(ops[0].reg).lower()
-                        pushed = REG_BITS.get(pname, 0)
+                        # EV-8203: only a register still live at the push carries an incoming
+                        # value; a body-defined register pushed as an argument does not.
+                        pushed = REG_BITS.get(pname, 0) & live
                     if pushed:
                         new_slots[new_esp_off] = (pushed, insn.address)
                     else:
@@ -3578,7 +3686,18 @@ def _cfg_abi_walk(va):
 
 
 def guest_abi(va):
-    """Full ABI shape for `va`, memoised per process -- see the memo note above."""
+    """Full ABI shape for `va`, memoised per process and across processes on disk.
+
+    Disk reuse is only for the outermost query: an answer computed while another walk is
+    active can depend on the ancestor stack (the taint rule above) and must not be recorded.
+    """
+    if abi_memo_enabled() and not _ABI_MEMO_FRAMES:
+        hit, answer = _abi_root_cache_get(va)
+        if hit:
+            return answer
+        answer = _abi_memo("abi", va, _cfg_abi)
+        _abi_root_cache_put(va, answer)
+        return answer
     return _abi_memo("abi", va, _cfg_abi)
 
 
@@ -6085,18 +6204,23 @@ def silence_names(args):
     return ",".join(out)
 
 
-def write_body(va, proto, body_lines, naked=False, shim=False):
+def write_body(va, proto, body_lines, naked=False, shim=False, path=None):
     """Replaces the scaffold's TODO comment with the function definition.
 
     The definition repeats the convention from the prototype, because MSVC rejects a
     definition whose calling convention differs from the declaration (C2373). A `naked`
     body is bare asm: the lines carry the instructions, and `__asm { }` plus
     `__declspec(naked)` are supplied here so a family member cannot be written half-way.
+    A batch writer that already knows the scaffold path passes it as `path`, so writing
+    one body does not rescan every reconstruction in the tree.
     """
-    info = cycle.translations().get(va)
-    if info is None:
-        return None, "the scaffold did not register the translation"
-    path = Path(info["path"])
+    if path is None:
+        info = cycle.translations().get(va)
+        if info is None:
+            return None, "the scaffold did not register the translation"
+        path = Path(info["path"])
+    else:
+        path = Path(path)
     text = path.read_text(encoding="utf-8")
     if not TODO_BLOCK.search(text):
         return None, f"{path.name} has no TODO(translate) block to replace"
@@ -9143,7 +9267,8 @@ def ssewave_unscaffold(va, name, ns):
         cpp_name = cpp.name
         cpp.unlink()
         removed.append(cpp_name)
-    header = cycle.FUNC_DIR / cycle.NS_HEADER[ns]
+    header_name = "obj_effects.h" if ns == "obj" and name.startswith("RCF_Obj_Effect") else cycle.NS_HEADER[ns]
+    header = cycle.FUNC_DIR / header_name
     lines = header.read_text(encoding="utf-8").split("\n")
     extern_line = f"extern const Function {symbol};"
     extern_at = next((index for index, line in enumerate(lines) if line == extern_line), None)
@@ -10259,6 +10384,7 @@ EFFECT_MAX_ARG = 0xFFC
 # A body may load a pointer from a self/arg block field and dereference it (one level).
 # The fixture plants up to this many such field pointers into `g_effect_ptr_block[i]`.
 EFFECT_MAX_PTR_FIELDS = 4
+EFFECT_MAX_PTR_WINDOWS = 4
 # Receiver words a body both reads and writes (a cursor, counter or accumulator) start at zero
 # instead of the fixture grid's tag; a negative starting cursor sends counted loops through memory.
 EFFECT_MAX_ZERO_FIELDS = 4
@@ -10344,6 +10470,18 @@ def effect_canon_reg(name):
     return _SUBREG_FAMILY.get((name or "").lower())
 
 
+def _lea_self_noop(insn):
+    """`lea r,[r]` / `lea esp,[esp]` (with optional displacement 0) is the compiler's alignment NOP."""
+    if insn.mnemonic != "lea" or len(insn.operands) != 2:
+        return False
+    dst, src = insn.operands
+    if dst.type != 1 or src.type != 3 or src.mem.index or not src.mem.base:
+        return False
+    if src.mem.disp != 0:
+        return False
+    return insn.reg_name(dst.reg).lower() == insn.reg_name(src.mem.base).lower()
+
+
 def effect_written_info(insn):
     """The GPR families an instruction writes and the EAX bits it newly defines.
 
@@ -10353,6 +10491,8 @@ def effect_written_info(insn):
     not counted as a fresh full EAX: they derive their result from the old partial register
     and cannot make the caller's residue disappear from the comparison.
     """
+    if _lea_self_noop(insn):
+        return set(), 0
     try:
         _reads, writes = insn.regs_access()
     except Exception:
@@ -10444,6 +10584,86 @@ def effect_cfg(insns, first_va, size):
         else:
             successors.append(fall)
     return addrs, index, successors
+
+
+def effect_frame_written_bytes(insns, first_va, size):
+    """Frame-block bytes definitely written before each instruction, per the CFG.
+
+    EV-8144: a `lea r,[ebp-d]` frames a local whose address is handed to a direct callee.
+    The recorder does not execute the callee, so the only values the pointed word can hold
+    are the ones the body itself stored before the call. On the original side `[ebp-d]`
+    starts as leftover stack bytes and on the translated side `frame_block` as uninitialised
+    heap bytes; a word the body never wrote is therefore not fixture-comparable. This is a
+    forward must-analysis: the set at an instruction is every byte stored by a `[ebp+disp]`
+    store (disp < 0) on *every* path from entry that reaches it. Joins intersect, a loop head
+    takes the greatest fixed point, and a call contributes nothing (the recorder is a stub,
+    not the caller's callee). Returns `{address: set(byte_disp)}` or None when the CFG has
+    no entry. The caller checks that the four bytes of a host word are all present.
+    """
+    addrs, index, successors = effect_cfg(insns, first_va, size)
+    n = len(insns)
+    if not n:
+        return {}
+    gen = [set() for _ in range(n)]
+    for pos, insn in enumerate(insns):
+        if not effect_writes_memory(insn):
+            continue
+        dst = insn.operands[0]
+        if dst.type != 3 or dst.mem.index:
+            continue
+        base = insn.reg_name(dst.mem.base).lower() if dst.mem.base else ""
+        if base != "ebp":
+            continue
+        disp = dst.mem.disp
+        width = dst.size
+        if disp >= 0 or width <= 0 or width > 64 or disp % 4:
+            continue
+        if disp < -0x10000:
+            continue
+        gen[pos] = set(range(disp, disp + width))
+    reachable = set()
+    stack = [0]
+    while stack:
+        pos = stack.pop()
+        if pos in reachable or pos < 0 or pos >= n:
+            continue
+        reachable.add(pos)
+        stack.extend(successors[pos])
+    preds = {pos: [] for pos in reachable}
+    for pos in reachable:
+        for nxt in successors[pos]:
+            if nxt in preds:
+                preds[nxt].append(pos)
+    universe = set()
+    for g in gen:
+        universe |= g
+    must_in = {pos: set(universe) for pos in reachable}
+    must_in[0] = set()
+    out = {pos: must_in[pos] | gen[pos] for pos in reachable}
+    changed = True
+    rounds = 0
+    while changed and rounds < 200:
+        changed = False
+        rounds += 1
+        for pos in sorted(reachable):
+            if pos == 0:
+                continue
+            incoming = preds[pos]
+            if incoming:
+                new_in = set(out[incoming[0]])
+                for pre in incoming[1:]:
+                    new_in &= out[pre]
+            else:
+                new_in = set()
+            if new_in != must_in[pos]:
+                must_in[pos] = new_in
+                new_out = new_in | gen[pos]
+                if new_out != out[pos]:
+                    out[pos] = new_out
+                    changed = True
+    if changed:
+        return {}
+    return {addrs[pos]: must_in[pos] for pos in reachable}
 
 
 def _mov_ebp_esp(insn):
@@ -10780,6 +11000,8 @@ def effect_ptr_origins(insns, frame_at, frame_depth, first_va, size, call_pops, 
             cur = {reg: val for reg, val in old.items()
                    if reg not in VOLATILE_REGS
                    or (reg == "ecx" and child.get("ecx_preserved"))}
+            if not child.get("direct"):
+                cur = {key: val for key, val in cur.items() if not key.startswith("mem:")}
             if child.get("direct"):
                 cur["eax"] = ("out", 0, 0)
         else:
@@ -10789,6 +11011,39 @@ def effect_ptr_origins(insns, frame_at, frame_depth, first_va, size, call_pops, 
             else:
                 families = info[0]
                 cur = {reg: val for reg, val in old.items() if reg not in families}
+            # A direct-call result kept in a self/argument word is still the pointer into
+            # the planted output block when a later load brings it back (`0x000865d0`:
+            # `[esi+0xCC] = call(); edx = [esi+0xCC]; [edx+4] = esi`).  Track that word
+            # as `mem:<container>:<offset>` so the load does not look like a fixture-
+            # planted field pointer.  Any other store to the same block range drops it.
+            if effect_writes_memory(insn) and insn.operands[0].type == op_mem:
+                dest = insn.operands[0]
+                key = None
+                raw_base = (insn.reg_name(dest.mem.base).lower()
+                            if dest.mem.base and not dest.mem.index else "")
+                if raw_base == "esp" or raw_base == "ebp" or raw_base == "eip":
+                    pass
+                elif raw_base in old:
+                    base_kind, base_slot, base_off = old[raw_base]
+                    if base_kind in ("self", "arg"):
+                        code = 0 if base_kind == "self" else base_slot + 1
+                        field_off = dest.mem.disp + base_off
+                        prefix = f"mem:{code}:"
+                        if dest.size == 4 and field_off >= 0 and field_off % 4 == 0 \
+                                and field_off <= 0xFFC:
+                            key = f"{prefix}{field_off}"
+                        for tracked in [k for k in cur if k.startswith(prefix)]:
+                            t_off = int(tracked.rsplit(":", 1)[1])
+                            if t_off < field_off + dest.size and field_off < t_off + 4:
+                                cur.pop(tracked, None)
+                        if key is not None and insn.mnemonic == "mov" \
+                                and len(insn.operands) == 2 \
+                                and insn.operands[1].type == op_reg:
+                            raw_src = insn.reg_name(insn.operands[1].reg).lower()
+                            src_origin = old.get(raw_src)
+                            if insn.operands[1].size == 4 and src_origin is not None \
+                                    and src_origin[0] == "out":
+                                cur[key] = ("out", src_origin[1], src_origin[2])
         loaded = None
         if len(insn.operands) == 2 and insn.operands[0].type == op_reg:
             raw_dest = insn.reg_name(insn.operands[0].reg).lower()
@@ -10802,6 +11057,13 @@ def effect_ptr_origins(insns, frame_at, frame_depth, first_va, size, call_pops, 
                     elif src.type == op_mem and not src.mem.index and src.size == 4:
                         raw_base = (insn.reg_name(src.mem.base).lower()
                                     if src.mem.base else "")
+                        if not src.mem.base and not src.mem.index:
+                            # A pointer kept in a writable global: plant a fixture block
+                            # address at that global instead of a tag, so the body reads
+                            # through the same pointer on both sides.
+                            abs_va = src.mem.disp & 0xFFFFFFFF
+                            if abs_va != 0 and effect_writable(abs_va):
+                                loaded = ("gptr", abs_va, 0)
                         if raw_base in FULL_REGS:
                             slot = None
                             if raw_base == "esp" and insn.address in depth_at:
@@ -10815,7 +11077,7 @@ def effect_ptr_origins(insns, frame_at, frame_depth, first_va, size, call_pops, 
                                 entry_off = src.mem.disp - frame_depth
                                 if entry_off >= 4 and (entry_off - 4) % 4 == 0:
                                     slot = (entry_off - 4) // 4
-                            if slot is not None and 0 <= slot <= 2:
+                            if slot is not None and 0 <= slot <= 15:
                                 loaded = ("arg", slot, 0)
                             elif slot is None and raw_base in old:
                                 base_kind, base_slot, base_off = old[raw_base]
@@ -10825,15 +11087,49 @@ def effect_ptr_origins(insns, frame_at, frame_depth, first_va, size, call_pops, 
                                             and field_off <= 0xFFC:
                                         container_code = (0 if base_kind == "self"
                                                           else base_slot + 1)
-                                        loaded = ("fld",
-                                                  (container_code << 16) | (field_off & 0xFFFF),
-                                                  0)
+                                        tracked = old.get(f"mem:{container_code}:{field_off}")
+                                        if tracked is not None:
+                                            loaded = tracked
+                                        else:
+                                            loaded = ("fld",
+                                                      (container_code << 16) | (field_off & 0xFFFF),
+                                                      0)
+                                elif base_kind in ("fld", "gptr", "fldval", "gptrval"):
+                                    # A word read out of a planted pointer block: a grid tag
+                                    # unless the fixture wrote something else there.  Marked
+                                    # so a body that dereferences it or feeds it back into a
+                                    # pointer field is refused instead of faulting.
+                                    loaded = ("fldval" if base_kind in ("fld", "fldval")
+                                              else "gptrval", base_slot, base_off + src.mem.disp)
                 elif insn.mnemonic == "lea":
-                    if src.type == op_mem and not src.mem.index and src.mem.base:
+                    if src.type == op_mem and src.mem.base:
                         raw_base = insn.reg_name(src.mem.base).lower()
-                        if raw_base in FULL_REGS and raw_base in old:
+                        raw_index = (insn.reg_name(src.mem.index).lower()
+                                     if src.mem.index else "")
+                        if not raw_index and raw_base in ("esp", "ebp"):
+                            # Address of the caller's own frame: a raw stack pointer, never
+                            # comparable with the translation's frame. EV-8144: keep whether
+                            # the base is EBP so a host word handed to a recorded direct call
+                            # can be normalized by the stub to the block-relative content.
+                            loaded = ("local_ebp" if raw_base == "ebp" else "local_esp",
+                                      src.mem.disp & 0xFFFFFFFF, 0)
+                        elif not raw_index and raw_base in FULL_REGS and raw_base in old:
                             kind, slot, off = old[raw_base]
                             loaded = (kind, slot, off + src.mem.disp)
+                        elif raw_index and src.mem.disp == 0 and raw_base in FULL_REGS \
+                                and raw_base in old and raw_index in old:
+                            # EV-8140: a table index into a pointer field (`mov eax,
+                            # [ecx+0x188]; lea eax, [eax+ecx*4]`): the field is planted with
+                            # a block address and the index argument is clamped to
+                            # kEffectArgBoundMask, so the scaled read stays inside it.
+                            # Only a whole-word scale of a stack argument is comparable.
+                            kind, slot, off = old[raw_base]
+                            idx_kind, idx_slot, idx_off = old[raw_index]
+                            shift = {1: 0, 2: 1, 4: 2, 8: 3}.get(src.mem.scale)
+                            if kind == "fld" and off == 0 and idx_kind == "arg" \
+                                    and idx_off == 0 and 0 <= idx_slot <= 5 and shift is not None \
+                                    and raw_index != raw_base:
+                                loaded = ("fldidx", slot, (idx_slot << 4) | shift)
                 elif insn.mnemonic in ("add", "sub") and src.type == op_imm \
                         and raw_dest in old:
                     kind, slot, off = old[raw_dest]
@@ -10859,10 +11155,20 @@ def effect_ptr_origins(insns, frame_at, frame_depth, first_va, size, call_pops, 
                 states[nxt] = dict(out_set)
                 work.append(nxt)
                 continue
-            old_set = frozenset(states[nxt].items())
-            joined = old_set & out_set
-            if joined != old_set:
-                states[nxt] = dict(joined)
+            prev = states[nxt]
+            # Intersection drops a register whose origin differs between two arms.  A stack
+            # address on either arm must not become a comparable value at the join: keep it
+            # poisoned instead.
+            joined = {}
+            for key in set(prev) | set(out):
+                x = prev.get(key)
+                y = out.get(key)
+                if x is not None and x == y:
+                    joined[key] = x
+                elif (x is not None and x[0] in ("local_ebp", "local_esp", "poison"))                         or (y is not None and y[0] in ("local_ebp", "local_esp", "poison")):
+                    joined[key] = ("poison", 0, 0)
+            if joined != prev:
+                states[nxt] = joined
                 work.append(nxt)
     return {insn.address: dict(states.get(pos, {})) for pos, insn in enumerate(insns)}
 
@@ -10917,6 +11223,94 @@ def effect_const_regs(insns, first_va, size, call_pops, depth_at):
     return {insn.address: dict(states.get(pos, {})) for pos, insn in enumerate(insns)}
 
 
+def effect_nonzero_divisors(insns, first_va, size):
+    """`div`/`idiv` addresses whose divisor is a proved non-zero 32-bit constant.
+
+    A straight-line abstract pass tracks full-register constants and an immediate stack, and
+    forgets everything at a branch target or a control transfer, so only a constant that
+    reaches the divide without a join is accepted. `mov reg, imm`, `mov reg, reg`,
+    `push imm; pop reg` (the common `push 0x14; … pop ecx; idiv ecx` idiom) and
+    `xor/sub reg, reg` are modelled; any other write forgets the register.
+    """
+    op_reg, op_imm = 1, 2
+    targets = set()
+    for insn in insns:
+        mnemonic = insn.mnemonic
+        if mnemonic != "call" and mnemonic.startswith(("j", "loop")) and insn.operands \
+                and insn.operands[0].type == op_imm:
+            targets.add(insn.operands[0].imm & 0xFFFFFFFF)
+    regs = {}
+    stack = []
+    proved = set()
+
+    def forget_written(info):
+        nonlocal stack
+        if info is None:
+            regs.clear()
+            stack = []
+            return
+        families = info[0]
+        for family in families:
+            regs.pop(family, None)
+        if "esp" in families or "ebp" in families:
+            stack = []
+
+    for insn in insns:
+        if insn.address in targets:
+            regs = {}
+            stack = []
+        mnemonic = insn.mnemonic
+        ops = insn.operands
+        if mnemonic in ("div", "idiv"):
+            if ops and ops[0].type == op_reg:
+                name = insn.reg_name(ops[0].reg).lower()
+                value = regs.get(name)
+                if value is not None and value != 0:
+                    proved.add(insn.address)
+            regs.pop("eax", None)
+            regs.pop("edx", None)
+            continue
+        if mnemonic == "call" or mnemonic in ("ret", "retf", "iret", "iretd", "leave") \
+                or mnemonic.startswith(("j", "loop")):
+            regs = {}
+            stack = []
+            continue
+        if mnemonic == "push" and ops:
+            value = None
+            if ops[0].type == op_imm:
+                value = ops[0].imm & 0xFFFFFFFF
+            elif ops[0].type == op_reg and ops[0].size == 4:
+                value = regs.get(insn.reg_name(ops[0].reg).lower())
+            stack.append(value)
+            continue
+        if mnemonic == "pop" and ops:
+            value = stack.pop() if stack else None
+            info = effect_written_info(insn)
+            forget_written(info)
+            if value is not None and ops[0].type == op_reg and ops[0].size == 4:
+                name = insn.reg_name(ops[0].reg).lower()
+                if name in FULL_REGS:
+                    regs[name] = value
+            continue
+        info = effect_written_info(insn)
+        old = dict(regs)
+        forget_written(info)
+        if len(ops) == 2 and ops[0].type == op_reg and ops[0].size == 4:
+            raw_dest = insn.reg_name(ops[0].reg).lower()
+            if raw_dest in FULL_REGS:
+                dst, src = ops
+                if mnemonic == "mov" and src.type == op_imm:
+                    regs[raw_dest] = src.imm & 0xFFFFFFFF
+                elif mnemonic == "mov" and src.type == op_reg and src.size == 4:
+                    raw_src = insn.reg_name(src.reg).lower()
+                    if raw_src in old:
+                        regs[raw_dest] = old[raw_src]
+                elif mnemonic in ("xor", "sub") and src.type == op_reg \
+                        and insn.reg_name(src.reg).lower() == raw_dest:
+                    regs[raw_dest] = 0
+    return proved
+
+
 def effect_comparable_regs(insns, frame_at, frame_depth, first_va, size, ptr_origins,
                            call_pops, depth_at, call_contracts=None):
     """Full-width registers provably holding a value the fixture makes equal on both sides.
@@ -10936,6 +11330,21 @@ def effect_comparable_regs(insns, frame_at, frame_depth, first_va, size, ptr_ori
 
     def mem_tag(pos, old, insn, op):
         if op.mem.index:
+            raw_base = insn.reg_name(op.mem.base).lower() if op.mem.base else ""
+            raw_idx = insn.reg_name(op.mem.index).lower() if op.mem.index else ""
+            if raw_idx not in FULL_REGS or raw_idx not in old:
+                return None
+            if not raw_base:
+                abs_va = op.mem.disp & 0xFFFFFFFF
+                if old.get(raw_idx) == "arg" and op.size in (1, 2, 4) \
+                        and op.mem.scale in (1, 2, 4, 8) \
+                        and effect_readable(abs_va) \
+                        and effect_readable(abs_va + 0x3F * op.mem.scale + op.size - 1):
+                    return "val"
+                return None
+            if raw_base in old and old[raw_base] in ("self", "arg", "val", "ret") \
+                    and old.get(raw_idx) == "arg" and op.size in (1, 2, 4):
+                return "val"
             return None
         raw_base = insn.reg_name(op.mem.base).lower() if op.mem.base else ""
         if raw_base in ("esp", "ebp"):
@@ -11083,14 +11492,21 @@ def effect_shadow_stacks(insns, frame_at, frame_depth, first_va, size, ptr_origi
             origin = ptr_origins.get(insn.address, {}).get(raw)
             if origin is not None:
                 kind, slot, off = origin
+                if kind in ("local_ebp", "local_esp"):
+                    disp = slot if slot < 0x80000000 else slot - 0x100000000
+                    return ("host", kind, disp, off)
+                if kind == "poison":
+                    return ("host", "poison", 0, 0)
                 return ("ptr", kind, slot, off)
             if const_at and raw in const_at.get(insn.address, {}):
                 return ("imm", const_at[insn.address][raw])
             if cmp_at and raw in cmp_at.get(insn.address, {}):
                 return ("val",)
             if raw in ("esp", "ebp"):
-                return ("host", raw)
-            return None
+                return ("host", "frame", 0, 0)
+            # A register whose provenance the join dropped (a constant on one arm, a
+            # fixture-planted field on the other) still holds a comparable guest value.
+            return ("val",)
         if op.type == op_mem:
             if op.mem.index:
                 return None
@@ -11105,7 +11521,7 @@ def effect_shadow_stacks(insns, frame_at, frame_depth, first_va, size, ptr_origi
                 effective = op.mem.disp - depth
                 if op.size in (1, 2, 4) and effective >= 4 and (effective - 4) % 4 == 0:
                     slot = (effective - 4) // 4
-                    if 0 <= slot <= 2:
+                    if 0 <= slot <= 15:
                         return ("ptr", "arg", slot, 0) if op.size == 4 else ("val",)
                 return None
             if raw_base == "ebp":
@@ -11120,7 +11536,7 @@ def effect_shadow_stacks(insns, frame_at, frame_depth, first_va, size, ptr_origi
                         return cur[idx]
                 if op.size in (1, 2, 4) and entry_off >= 4 and (entry_off - 4) % 4 == 0:
                     slot = (entry_off - 4) // 4
-                    if 0 <= slot <= 2:
+                    if 0 <= slot <= 15:
                         return ("ptr", "arg", slot, 0) if op.size == 4 else ("val",)
                 return None
             base = effect_canon_reg(raw_base)
@@ -12437,6 +12853,19 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
     # recorder stores every invocation, so a body whose branches are conservative forward-only
     # jumps inside the decoded instructions can skip or repeat a call: `direct_dynamic` let the
     # comparator require equal observed counts instead of one invocation per static call site.
+    # EV-8144: a host word is only the caller's frame block when EBP is really the frame
+    # pointer (same rule as draftbody.frame_plan: push/pop/mov ebp,esp are the prologue).
+    ebp_frame_ok = True
+    for _ins in insns:
+        _ops = _ins.operands
+        if _ops and _ops[0].type == op_reg and _ins.reg_name(_ops[0].reg).lower() == "ebp":
+            if _ins.mnemonic in ("push", "pop", "cmp", "test"):
+                continue
+            if _ins.mnemonic == "mov" and len(_ops) > 1 and _ops[1].type == op_reg \
+                    and _ins.reg_name(_ops[1].reg).lower() == "esp":
+                continue
+            ebp_frame_ok = False
+            break
     call_contracts = {}
     call_pops = {}
     call_windows = []
@@ -12515,7 +12944,21 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                 return None, (f"direct call target {target:#010x} crosses a page boundary "
                               f"inside its 5-byte recorder patch")
             raw_abi = guest_abi(target)
-            tm = draftbody.classify_abi(raw_abi) if raw_abi is not None else None
+            # The recorder replaces the target with its own stub on both sides of the stand,
+            # so the callee is observed, never executed: an incoming EAX it would read is
+            # supplied by the stub, not by the caller. Treat the residue as dead (callee=True)
+            # so a plain thiscall/cdecl target is still contract-checked for pops and stack
+            # arguments instead of being refused on a read the recorder never performs.
+            raw_m = draftbody.classify_abi(raw_abi, callee=True) if raw_abi is not None else None
+            if raw_m is not None and raw_m.get("kind") == "unsupported":
+                return None, (f"direct call target {target:#010x} ABI unsupported: "
+                              f"{raw_m.get('reason', raw_m.get('kind'))}")
+            # A translated callee is reached through its registered translation adapter,
+            # and draftbody.call() gives that registered ABI precedence over the raw
+            # bytes (EV-8387: 0x159660 is raw cdecl by the walk but registered
+            # rc::kThiscall0, so the draft emitted guest_thiscall0 against a cdecl
+            # recorder spec and the comparator rejected the draft).
+            tm = draftbody.translated_abi_model(target) or raw_m
             if tm is None:
                 return None, f"direct call target {target:#010x} has no proved epilogue"
             kind = tm.get("kind")
@@ -12535,8 +12978,10 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                 "kind": kind,
                 "pops": pops,
                 "args": need,
-                "ecx": 1 if raw_abi.get("ecx") else 0,
-                "edx": 1 if raw_abi.get("edx") else 0,
+                "ecx": 1 if tm.get("ecx") else 0,
+                "edx": 1 if tm.get("edx") else 0,
+                "host_mask": 0,
+                "host_seen": False,
             }
             known = direct_target_by_va.get(target)
             if known is None:
@@ -12547,6 +12992,7 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                     if descriptor[key] != known[key]:
                         return None, (f"direct calls to {target:#010x} disagree on {key}: "
                                       f"{known[key]!r} vs {descriptor[key]!r}")
+                descriptor = known
             meta = {"call_addr": insn.address, **descriptor}
             meta["need"] = need
             if direct_meta is None:
@@ -12616,6 +13062,7 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
     shadow_at = effect_shadow_stacks(
         insns, frame_at, frame_depth, va, len(raw), ptr_origins, call_pops, depth_at,
         const_at, cmp_at)
+    frame_written_at = effect_frame_written_bytes(insns, va, len(raw))
     xmm_at, xmm_problem = effect_xmm_defined(insns, va, len(raw))
     if xmm_problem:
         return None, xmm_problem
@@ -12648,10 +13095,14 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                 imms.append(value)
     arg_slots = []
     ptr_fields = []
+    gptr_windows = []
+    scaled_bound_slots = set()
     field_copies = []
+    ptr_field_stores = []
     self_state_reads = set()
     self_state_writes = set()
     direct_ret_block = False
+    nonzero_divs = effect_nonzero_divisors(insns, va, len(raw))
 
     def note_arg_slot(slot):
         if not (0 <= slot <= 2):
@@ -12671,7 +13122,7 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
         if insn.mnemonic.startswith("f") and 0 <= offset < len(raw) \
                 and raw[offset] in range(0xD8, 0xE0):
             return None, f"x87 at {insn.address:#010x}"
-        if insn.mnemonic in ("div", "idiv"):
+        if insn.mnemonic in ("div", "idiv") and insn.address not in nonzero_divs:
             return None, "divides: the fixture cannot promise a non-zero divisor"
         if insn.mnemonic in ("movs", "stos", "lods", "cmps", "scas", "ins", "outs"):
             return None, f"string instruction at {insn.address:#010x}"
@@ -12755,7 +13206,13 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
         # register holding an argument, and a `[ecx+disp]` after that dereferences a pointer
         # the fixture cannot supply. The must-analysis is over the CFG, so any path that
         # redefines ECX kills the self alias at the join.
-        if mnemonic != "call" and "ecx" in reads and ecx_self_at.get(addr):
+        # `push ecx` in a prologue is the compiler's allocate-four-bytes idiom, not a
+        # read of the incoming self: the pushed word is only consumed if a callee is
+        # actually handed it, which the shadow stack's ptr-origin check sees below.
+        _ecx_alloc = (mnemonic == "push" and len(insn.operands) == 1
+                      and insn.operands[0].type == op_reg
+                      and insn.reg_name(insn.operands[0].reg).lower() == "ecx")
+        if mnemonic != "call" and "ecx" in reads and ecx_self_at.get(addr) and not _ecx_alloc:
             # `xor ecx,ecx` / `sub ecx,ecx` zero the register: capstone still reports ECX
             # as read (read-modify-write), but the incoming self is not used.
             zeroing = (mnemonic in ("xor", "sub") and len(insn.operands) == 2
@@ -12781,35 +13238,63 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                     if len(shadow) < need:
                         return None, (f"call at {addr:#010x} supplies "
                                       f"{len(shadow)} stack word(s), callee reads {need}")
+                    site_host = 0
                     for slot in range(need):
                         entry = shadow[slot]
+                        if isinstance(entry, tuple) and entry[0] == "host":
+                            # EV-8144: a plain `lea r,[ebp+disp]` of the caller's frame
+                            # block or argument copy. The recorder stub writes a fixed
+                            # per-slot sentinel through the pointer and records that word
+                            # in the argument grid, so out-parameters come back
+                            # deterministic on both sides and the raw address (never equal
+                            # across the two sides) is not compared. Argument words
+                            # (`[ebp+8..]`) on the translated side live in `arg_block`,
+                            # frame slots (`[ebp-d]`) in the malloc'd `frame_block`, and
+                            # both are writable aligned words in the original frame.
+                            if (ebp_frame_ok and entry[1] == "local_ebp" and entry[3] == 0
+                                    and entry[2] % 4 == 0):
+                                disp = entry[2]
+                                if 8 <= disp <= 0x7FFFFFFF or -0x10000 <= disp < 0:
+                                    site_host |= 1 << slot
+                                    if disp >= 8 and (disp - 8) % 4 == 0:
+                                        arg_words = max(arg_words, (disp - 8) // 4 + 1)
+                                    continue
+                            return None, (f"call at {addr:#010x} argument word "
+                                          f"{slot} is not fixture-safe (host)")
                         if not isinstance(entry, tuple) or \
                                 entry[0] not in ("imm", "ptr", "safe", "val"):
                             return None, (f"call at {addr:#010x} argument word "
                                           f"{slot} is not fixture-safe "
                                           f"({entry[0] if isinstance(entry, tuple) else entry!r})")
                         if entry[0] == "ptr":
-                            if entry[1] not in ("self", "arg", "fld", "out"):
+                            if entry[1] not in ("self", "arg", "fld", "out", "gptr", "gptrval", "fldval"):
                                 return None, (f"call at {addr:#010x} argument word "
                                               f"{slot} has unknown pointer origin")
                             if entry[1] == "self":
                                 self_read = True
+                    canon = direct_target_by_va.get(dm["target"], dm)
+                    if canon.get("host_seen") and canon.get("host_mask", 0) != site_host:
+                        return None, (f"direct calls to {dm['target']:#010x} disagree on "
+                                      f"host argument words: {canon.get('host_mask', 0):#x} "
+                                      f"vs {site_host:#x}")
+                    canon["host_mask"] = site_host
+                    canon["host_seen"] = True
                 if dm.get("ecx"):
                     ecx_origin = origin_at.get("ecx")
                     ecx_const = const_at.get(addr, {}).get("ecx")
-                    if ecx_origin is not None and ecx_origin[0] in ("self", "arg", "fld", "out"):
+                    if ecx_origin is not None and ecx_origin[0] in ("self", "arg", "fld", "out", "gptr", "gptrval", "fldval"):
                         if ecx_origin[0] == "self":
                             self_read = True
-                    elif ecx_const is None and "ecx" not in cmp_at.get(addr, {}):
+                    elif ecx_origin is not None:
                         return None, (f"call at {addr:#010x} passes a non-comparable "
                                       f"ECX to target {dm['target']:#010x}")
                 if dm.get("edx"):
                     edx_origin = origin_at.get("edx")
                     edx_const = const_at.get(addr, {}).get("edx")
-                    if edx_origin is not None and edx_origin[0] in ("self", "arg", "fld", "out"):
+                    if edx_origin is not None and edx_origin[0] in ("self", "arg", "fld", "out", "gptr", "gptrval", "fldval"):
                         if edx_origin[0] == "self":
                             self_read = True
-                    elif edx_const is None and "edx" not in cmp_at.get(addr, {}):
+                    elif edx_origin is not None:
                         return None, (f"call at {addr:#010x} passes a non-comparable "
                                       f"EDX to target {dm['target']:#010x}")
             else:
@@ -12884,6 +13369,10 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                                               f"{slot} is not fixture-safe")
         for index, op in enumerate(insn.operands):
             if op.type == op_mem:
+                # LEA computes an address and never reads memory; the pointer-origin
+                # analysis already tracks its result (`lea esp,[esp]` is an alignment NOP).
+                if insn.mnemonic == "lea":
+                    continue
                 base = insn.reg_name(op.mem.base).lower() if op.mem.base else ""
                 index_reg = insn.reg_name(op.mem.index).lower() if op.mem.index else ""
                 if index_reg:
@@ -12894,6 +13383,59 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                     # address would mix the fixture's two blocks and neither side owns it.
                     if insn.mnemonic == "lea" and index_reg in arg_regs:
                         continue
+                    # EV-8167: a read indexed by a clamped stack argument through a fixed base:
+                    # either a mapped image table (`[eax*4+abs]`) or the caller's own block
+                    # (`[ecx+eax*4]`). The index slot is clamped to 0x3F, so the worst-case
+                    # scaled offset stays inside the image section or the 0x1000-byte block.
+                    # Stores and unproven indices stay refused.
+                    idx_origin = (origin_at.get(effect_canon_reg(index_reg))
+                                  if index_reg in FULL_REGS else None)
+                    idx_shift = {1: 0, 2: 1, 4: 2, 8: 3}.get(op.mem.scale)
+                    base_origin = (origin_at.get(effect_canon_reg(base))
+                                   if base in FULL_REGS else None)
+                    indexed_write = index == 0 and effect_writes_memory(insn)
+                    if not indexed_write and idx_origin is not None \
+                            and idx_origin[0] == "arg" and idx_origin[2] == 0 \
+                            and 0 <= idx_origin[1] <= 2 and idx_shift is not None:
+                        idx_slot = idx_origin[1]
+                        if not base and op.mem.disp:
+                            abs_va = op.mem.disp & 0xFFFFFFFF
+                            last_va = abs_va + (0x3F << idx_shift) + op.size - 1
+                            if effect_readable(abs_va) and effect_readable(last_va):
+                                why = note_arg_slot(idx_slot)
+                                if why:
+                                    return None, why
+                                scaled_bound_slots.add(idx_slot)
+                                continue
+                        elif base_origin is not None:
+                            bkind, bslot, boff = base_origin
+                            if bkind == "gptr" and boff == 0 and op.mem.disp >= 0 \
+                                    and op.mem.disp + op.size + (0x3F << idx_shift) <= 0x1000:
+                                if bslot not in gptr_windows:
+                                    if len(ptr_fields) + len(gptr_windows) >= EFFECT_MAX_PTR_FIELDS:
+                                        return None, (f"more than {EFFECT_MAX_PTR_FIELDS} pointer "
+                                                      f"fields and global pointers")
+                                    gptr_windows.append(bslot)
+                                why = note_arg_slot(idx_slot)
+                                if why:
+                                    return None, why
+                                scaled_bound_slots.add(idx_slot)
+                                continue
+                            if bkind in ("self", "arg") \
+                                    and (bkind == "self" or bslot not in written_arg_words):
+                                disp = op.mem.disp + boff
+                                if disp >= 0 and disp + op.size + (0x3F << idx_shift) <= 0x1000:
+                                    why = note_arg_slot(idx_slot)
+                                    if why:
+                                        return None, why
+                                    if bkind == "arg":
+                                        why = note_arg_slot(bslot)
+                                        if why:
+                                            return None, why
+                                    else:
+                                        self_read = True
+                                    scaled_bound_slots.add(idx_slot)
+                                    continue
                     return None, f"indexed operand at {addr:#010x}"
                 origin = (origin_at.get(effect_canon_reg(base))
                           if base in FULL_REGS else None)
@@ -12950,6 +13492,22 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                         self_lo = disp if self_lo is None else min(self_lo, disp)
                         self_hi = (disp + op.size if self_hi is None
                                    else max(self_hi, disp + op.size))
+                    elif kind == "gptr":
+                        # Pointer loaded from a writable absolute global: the fixture writes
+                        # its own block address into that global, so reads/writes through it
+                        # stay inside the shared block and both sides see the same pointer.
+                        if not (disp >= 0 and disp + op.size <= 0x1000):
+                            return None, (f"global pointer displacement {disp:#x} is outside "
+                                          f"the block at {addr:#010x}")
+                        if slot not in gptr_windows:
+                            if len(ptr_fields) + len(gptr_windows) >= EFFECT_MAX_PTR_FIELDS:
+                                return None, (f"more than {EFFECT_MAX_PTR_FIELDS} pointer "
+                                              f"fields and global pointers")
+                            gptr_windows.append(slot)
+                    elif kind in ("fldval", "gptrval"):
+                        # The base was loaded out of a planted pointer block (`[this+8]`
+                        # then `[eax+0xc]`): the value there is a grid tag, not a pointer.
+                        return None, f"walks a pointer chain at {addr:#010x}"
                     elif kind == "arg":
                         # A store through the argument pointer lands inside the shared block,
                         # which `CompareEffect` snapshots and compares word for word after
@@ -12961,6 +13519,35 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                         why = note_arg_slot(slot)
                         if why:
                             return None, why
+                    elif kind == "fldidx":
+                        # EV-8140: scaled index into a pointer field (`[this+0x188]` table
+                        # indexed by a clamped stack argument).  The field is planted with a
+                        # pointer block and the index is clamped to 0x3F, so the worst-case
+                        # scaled offset must stay inside the block.
+                        container_code = slot >> 16
+                        field_off = slot & 0xFFFF
+                        index_slot = base_off >> 4
+                        shift = base_off & 0xF
+                        disp = op.mem.disp
+                        if not (disp >= 0
+                                and disp + op.size + (0x3F << shift) <= 0x1000):
+                            return None, (f"pointer field displacement {disp:#x} is outside "
+                                          f"the block at {addr:#010x}")
+                        # The index word is a scalar clamped to kEffectArgBoundMask, not a
+                        # pointer node: `note_arg_slot` would plant a block address there and
+                        # ClampEffectArgBounds refuses a slot that is both (EV-8140).
+                        if index_slot in arg_slots:
+                            return None, (f"argument word {index_slot} is both a pointer "
+                                          f"node and a table index at {addr:#010x}")
+                        key = (container_code, field_off)
+                        if key not in ptr_fields:
+                            if len(ptr_fields) >= EFFECT_MAX_PTR_FIELDS:
+                                return None, (f"dereferences more than "
+                                              f"{EFFECT_MAX_PTR_FIELDS} pointer fields")
+                            ptr_fields.append(key)
+                        scaled_bound_slots.add(index_slot)
+                        if container_code == 0:
+                            self_read = True
                     elif kind == "fld":
                         container_code = slot >> 16
                         field_off = slot & 0xFFFF
@@ -13006,6 +13593,24 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                             source = (src_origin[1] >> 16, src_origin[1] & 0xFFFF)
                             if target != source:
                                 field_copies.append((target, source))
+                        if disp % 4 == 0 and src_reg in FULL_REGS:
+                            # A receiver or argument word the body dereferences is planted
+                            # with a fixture block address.  A later store into that word
+                            # must keep it a planted pointer (or null), or the dereference
+                            # reads through a grid tag and faults at the patch layer
+                            # (`0x0019407b` writes a node's `next` tag back into `[this+8]`
+                            # and loops).  Checked against `ptr_fields` after the scan.
+                            src_kind = src_origin[0] if src_origin is not None else None
+                            if src_kind is None:
+                                src_const = const_at.get(addr, {}).get(effect_canon_reg(src_reg))
+                                src_kind = "const0" if src_const == 0 else "plain"
+                            target_code = 0 if kind == "self" else slot + 1
+                            ptr_field_stores.append((addr, (target_code, disp), src_kind))
+                elif is_write and origin is not None and origin[0] in ("self", "arg") \
+                        and len(insn.operands) > 1 and insn.operands[1].type == op_imm \
+                        and insn.operands[1].size == 4 and disp % 4 == 0:
+                    ptr_field_stores.append((addr, (0 if origin[0] == "self" else origin[1] + 1, disp),
+                                             "const0" if insn.operands[1].imm == 0 else "plain"))
                 elif base == "ecx":
                     if not ecx_self_at.get(addr):
                         return None, f"dereferences a loaded ECX at {addr:#010x}"
@@ -13023,7 +13628,8 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                                else max(self_hi, op.mem.disp + op.size))
                 elif base not in ("eip", ""):
                     return None, f"dereferences {base.upper()} at {addr:#010x}"
-                if not base and 0 < op.mem.disp < 0x10000000:
+                if (not base and 0 < op.mem.disp < 0x10000000
+                        and not (origin is not None and origin[0] == "gptr")):
                     window = op.mem.disp & ~3
                     # A field may start in one dword and end in the next: plant both, or one
                     # side reads a block the other never wrote (EV-0418).
@@ -13040,10 +13646,14 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                             # A read-only constant is the image's own immovable data: both
                             # sides read the same bytes, so there is nothing to plant and no
                             # writable address to demand.  Writes (and read-modify-write)
-                            # above still need a writable window.
+                            # above still need a writable window.  A writable section's read
+                            # is NOT a constant: other probes (and the game) may have written
+                            # the global, and an unplanted runtime pointer folded into a probe
+                            # tag made EV-8143 non-deterministic (0x000b5260 reads 0x444728).
                             if not effect_readable(window):
                                 return None, f"window {window:#010x} is not mapped"
-                            continue
+                            if not effect_writable(window):
+                                continue
                         if len(windows) == EFFECT_MAX_WINDOWS:
                             return None, f"more than {EFFECT_MAX_WINDOWS} absolute windows"
                         windows.append(window)
@@ -13055,7 +13665,9 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                            and insn.operands[1].mem.base else "")
             source_origin = (origin_at.get(effect_canon_reg(source_base))
                              if source_base in FULL_REGS else None)
-            chained = bool(mnemonic == "mov" and len(insn.operands) == 2
+            dest_full = (len(insn.operands) >= 1 and insn.operands[0].type == op_reg
+                         and insn.operands[0].size == 4)
+            chained = bool(dest_full and mnemonic == "mov" and len(insn.operands) == 2
                            and insn.operands[1].type == op_mem
                            and (source_base == "ecx"
                                 or (source_origin is not None
@@ -13091,6 +13703,15 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                     if why:
                         return None, why
                 changed = True
+    if len(ptr_fields) + len(gptr_windows) > EFFECT_MAX_PTR_FIELDS:
+        return None, (f"more than {EFFECT_MAX_PTR_FIELDS} pointer fields and global pointers")
+    for s_addr, target, src_kind in ptr_field_stores:
+        if target in ptr_fields:
+            if src_kind in ("fldval", "gptrval"):
+                return None, f"walks a pointer chain at {s_addr:#010x}"
+            if src_kind not in ("self", "arg", "fld", "gptr", "out", "const0"):
+                return None, (f"stores a non-pointer value into pointer field "
+                              f"{target[1]:#x} at {s_addr:#010x}")
     # A receiver word that is both read and written is state the body carries across an
     # iteration or branches on (cursor, counter, accumulator). The fixture grid tags every
     # word with a negative value, so such a word starts from a tag instead of zero and a
@@ -13105,26 +13726,35 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
     # A body that stores its argument and returns nothing leaves EAX as the caller left it,
     # so the original answers with the stand's own stub address and no `uint32_t` can
     # reproduce that residue: the comparison would measure the harness, not the translation.
+    # A body that stores its argument and returns nothing leaves EAX as the caller left it.
+    # ret_mask = 0 compares no bit of EAX (the stand's documented memory-effect-only
+    # contract), so the caller's residue is never read as the answer.
     if not eax_written:
-        return None, "writes no part of EAX (returns the caller's residue)"
-    # The comparison covers the bits EAX is guaranteed to carry at a `ret`, not every bit the
-    # body writes somewhere. A body whose early return does not touch EAX hands the caller's
-    # residue back, so a union over the whole body claims bits one path never writes: with a
-    # union, `0020c510` answered `0x4000` -- the caller's high bits -- where the translation
-    # answered 0, and the stand failed on a branch the fixtures do reach. The claim is a
-    # must-analysis over the basic blocks instead: a bit is comparable when every path that
-    # reaches a `ret` has set it. A body that also has a `ret` with nothing set is not
-    # comparable at all and is refused, the same way a body that never writes EAX is.
-    ret_mask = effect_ret_mask(insns, op_reg, op_imm, call_contracts)
-    if ret_mask == 0:
-        return None, "returns the caller's residue on one of its paths"
+        ret_mask = 0
+    else:
+        ret_mask = effect_ret_mask(insns, op_reg, op_imm, call_contracts)
+        # ret_mask = 0 is the stand's documented memory-effect-only contract: EAX is not
+        # compared, so a path that hands back the caller's residue is never read as the answer.
     for value in arith:
         if len(imms) >= EFFECT_MAX_IMMS:
             break
         if value not in imms:
             imms.append(value)
     pops = facts["pops"] or 0
-    if self_read:
+    # `self_read` is the forward scan's view: it sees `mov esi, ecx` even when the
+    # saved value is only restored before a callee that ignores ECX. The CFG walk
+    # proves whether any path actually consumes incoming ECX; when it says dead,
+    # the body is a plain stdcall/cdecl and calling it as thiscall would leave ECX
+    # live in the stand for no reason (0x3395db, 0x275470, 0x275a70).
+    ecx_live = bool(self_read)
+    if ecx_live:
+        try:
+            abi = guest_abi(va)
+        except (Exception, SystemExit):
+            abi = None
+        if abi is not None and not abi.get("ecx"):
+            ecx_live = False
+    if ecx_live:
         # The shared stand carries six stack words for every convention. A callee that
         # reads ECX as `self` must also pop every stack word it reads: with a bare `ret`
         # (`pops=0`) an argument `[esp+4]` is the caller's residue, not a planted word
@@ -13144,6 +13774,11 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
     bound_branches = set()
     arg_bound_mask = effect_arg_bound_mask(
         insns, frame_at, frame_depth, depth_at, arg_slots, branches=bound_branches)
+    for scaled_slot in sorted(scaled_bound_slots):
+        if scaled_slot in arg_slots:
+            return None, (f"argument word {scaled_slot} is both a pointer node and a table "
+                          f"index")
+        arg_bound_mask |= 1 << scaled_slot
     for baddr in direct_backward:
         if baddr not in bound_branches:
             return None, (f"direct call mode needs forward-only in-body branches "
@@ -13160,6 +13795,7 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
                               "slot": (0 if code == 0 else code - 1),
                               "off": off}
                              for code, off in sorted(ptr_fields)],
+              "ptr_windows": sorted(gptr_windows),
               "zero_fields": zero_fields,
               "arg_bound_mask": arg_bound_mask,
               "self_read": bool(self_read),
@@ -13185,8 +13821,197 @@ def effect_member(va, facts=None, raw=None, allow_calls=False, direct=False):
             "direct_ret_block": direct_ret_block,
             "direct_targets": [dict(target) for target in direct_targets],
             "direct_target_count": len(direct_targets),
+            "direct_host_mask": int(direct_targets[0].get("host_mask", 0) or 0),
+            "direct_extra_host_masks": [int(target.get("host_mask", 0) or 0)
+                                        for target in direct_targets[1:]],
         })
+    if direct_meta is not None and arg_bound_mask:
+        pair = effect_arg_loop_pair(
+            insns, frame_at, frame_depth, depth_at, arg_slots, arg_bound_mask)
+        if pair is not None:
+            member["arg_loop_start"], member["arg_loop_step"] = pair
     return member, None
+
+
+def effect_arg_loop_pair(insns, frame_at, frame_depth, depth_at, arg_slots, bound_mask):
+    """One-iteration counted loop over two stack arguments: `(start_slot, signed_step)`.
+
+    The canonical shape is `cmp cur, end; je exit; loop: ... call ...; add/sub cur, K;
+    cmp cur, end; jne loop; exit: ...` (0x0010e3e0, 0x0010e5a0, 0x0010e5e0): the cursor and
+    the end register both come from distinct stack arguments, the cursor is stepped by a
+    constant, and the backward `jne` repeats while they differ.  The fixture makes
+    `end = start + K` (or `start - K` for `sub`), so the loop always runs exactly once
+    instead of walking a pointer chain out of mapped memory; the stand already compares the
+    observed call count (`direct_dynamic`).  Returns None unless every part of the shape is
+    proved by the bytes.
+    """
+    if not bound_mask or (bound_mask & (bound_mask - 1)) != 0:
+        return None
+    bound_slot = (bound_mask & -bound_mask).bit_length() - 1
+    if bound_slot in arg_slots:
+        return None
+
+    def stack_slot(insn, op):
+        if op.type != 3 or op.mem.index or op.size != 4 or not op.mem.base:
+            return None
+        base = insn.reg_name(op.mem.base).lower()
+        off = None
+        if base == "esp":
+            depth = depth_at.get(insn.address)
+            if depth is not None:
+                off = op.mem.disp - depth
+        elif base == "ebp" and frame_at.get(insn.address) and frame_depth is not None:
+            off = op.mem.disp - frame_depth
+        if off is None or off < 4 or (off - 4) % 4:
+            return None
+        word = (off - 4) // 4
+        return word if 0 <= word <= 5 else None
+
+    branches = []
+    calls = []
+    for insn in insns:
+        mnem = insn.mnemonic
+        if mnem == "call":
+            calls.append(insn)
+        elif mnem.startswith("j"):
+            if not insn.operands or insn.operands[0].type != 2:
+                return None
+            target = insn.operands[0].imm & 0xFFFFFFFF
+            branches.append((insn, target))
+    backward = [(insn, target) for insn, target in branches if target <= insn.address]
+    if len(backward) != 1 or len(calls) != 1:
+        return None
+    back, head = backward[0]
+    if back.mnemonic != "jne":
+        return None
+    call = calls[0]
+    if not (head <= call.address < back.address):
+        return None
+
+    back_idx = insns.index(back)
+    if back_idx < 1:
+        return None
+    cmp_insn = insns[back_idx - 1]
+    if cmp_insn.mnemonic != "cmp" or len(cmp_insn.operands) != 2:
+        return None
+    regs = []
+    for op in cmp_insn.operands:
+        if op.type != 1 or op.size != 4:
+            return None
+        reg = cmp_insn.reg_name(op.reg).lower()
+        if reg not in ("esi", "edi", "ebx"):
+            return None
+        regs.append(reg)
+    if regs[0] == regs[1]:
+        return None
+
+    loop = [ix for ix in insns if head <= ix.address < back.address]
+    steps = {}
+    for ix in loop:
+        if ix.mnemonic in ("add", "sub") and len(ix.operands) == 2 \
+                and ix.operands[0].type == 1 and ix.operands[0].size == 4 \
+                and ix.operands[1].type == 2:
+            reg = ix.reg_name(ix.operands[0].reg).lower()
+            if reg in regs:
+                imm = ix.operands[1].imm & 0xFFFFFFFF
+                if imm == 0 or imm >= 0x80000000:
+                    return None
+                steps.setdefault(reg, []).append(imm if ix.mnemonic == "add" else -imm)
+        if ix is back:
+            continue
+        try:
+            _r, writes = ix.regs_access()
+        except Exception:
+            return None
+        written = {effect_canon_reg(ix.reg_name(r).lower()) for r in writes}
+        for op in ix.operands:
+            if op.type == 3 and op.mem.base:
+                base = effect_canon_reg(ix.reg_name(op.mem.base).lower())
+                if base in regs:
+                    if ix.mnemonic == "lea" and not op.mem.index:
+                        continue
+                    return None
+                if op.mem.index:
+                    idx_reg = effect_canon_reg(ix.reg_name(op.mem.index).lower())
+                    if idx_reg in regs:
+                        return None
+        if ix is cmp_insn:
+            continue
+        if ix.mnemonic in ("add", "sub") and ix.operands and ix.operands[0].type == 1 \
+                and ix.operands[0].size == 4 \
+                and ix.reg_name(ix.operands[0].reg).lower() in regs \
+                and ix.operands[1].type == 2 and ix is not call:
+            continue
+        if any(reg in written for reg in regs):
+            return None
+    if len(steps) != 1:
+        return None
+    cursor = next(iter(steps))
+    if len(steps[cursor]) != 1:
+        return None
+    other = regs[1] if regs[0] == cursor else regs[0]
+    # The backward compare must pair the stepped cursor with the untouched bound register.
+    if steps.get(other) is not None:
+        return None
+    step = steps[cursor][0]
+    if step == 0:
+        return None
+
+    # Any forward branch must be the single entry test that skips the whole loop.
+    forward = [(insn, target) for insn, target in branches if target > insn.address]
+    if len(forward) > 1:
+        return None
+    if forward:
+        fwd, target = forward[0]
+        if fwd.mnemonic != "je" or target <= back.address or fwd.address >= head:
+            return None
+        fwd_idx = insns.index(fwd)
+        if fwd_idx < 1:
+            return None
+        pre = insns[fwd_idx - 1]
+        if pre.mnemonic != "cmp" or len(pre.operands) != 2:
+            return None
+        pre_regs = []
+        for op in pre.operands:
+            if op.type != 1 or op.size != 4:
+                return None
+            pre_regs.append(pre.reg_name(op.reg).lower())
+        if sorted(pre_regs) != sorted(regs):
+            return None
+
+    # Trace both registers from the stack arguments to the loop entry.
+    arg_regs = {}
+    for ix in insns:
+        if ix.address >= head:
+            break
+        try:
+            _r, writes = ix.regs_access()
+        except Exception:
+            return None
+        written = {effect_canon_reg(ix.reg_name(r).lower()) for r in writes}
+        loaded = None
+        if ix.mnemonic == "mov" and len(ix.operands) == 2 and ix.operands[0].type == 1 \
+                and ix.operands[0].size == 4:
+            dest = ix.reg_name(ix.operands[0].reg).lower()
+            if dest in ("esi", "edi", "ebx"):
+                src = ix.operands[1]
+                if src.type == 1 and src.size == 4:
+                    loaded = arg_regs.get(ix.reg_name(src.reg).lower())
+                elif src.type == 3:
+                    loaded = stack_slot(ix, src)
+        for reg in written:
+            arg_regs.pop(reg, None)
+        if loaded is not None:
+            arg_regs[ix.reg_name(ix.operands[0].reg).lower()] = loaded
+    start_slot = arg_regs.get(cursor)
+    end_slot = arg_regs.get(other)
+    if start_slot is None or end_slot is None:
+        return None
+    if end_slot != bound_slot or start_slot == end_slot:
+        return None
+    if not (0 <= start_slot <= 5):
+        return None
+    return start_slot, step
 
 
 def effect_arg_bound_mask(insns, frame_at, frame_depth, depth_at, arg_slots, branches=None):
@@ -13553,6 +14378,18 @@ def effect_selftest():
         ("a store through the returned pointer asks for the output block",
          direct_call(push0, 0x00169143, bytes.fromhex("c7000100000031c0")),
          "admit", lambda m: m.get("direct_ret_block") is True),
+        # A result parked in a self word and read back (`0x000865d0`) is still the
+        # output-block pointer, not a fixture-planted field pointer.
+        ("a call result stored in a self word and dereferenced asks for the output block",
+         direct_call(push0 + bytes.fromhex("89ce"), 0x00169143,
+                     bytes.fromhex("8946048b560489420831c0")),
+         "admit", lambda m: m.get("direct_ret_block") is True
+         and ", 64u" in (effect_row(m) or "")),
+        ("a call result only parked in a self word keeps the scalar grid",
+         direct_call(push0 + bytes.fromhex("89ce"), 0x00169143,
+                     bytes.fromhex("89460431c0")),
+         "admit", lambda m: m.get("direct_ret_block") is False
+         and ", 64u" not in (effect_row(m) or "")),
         ("a returned scalar keeps the plain answer grid",
          direct_call(push0, 0x00169143, bytes.fromhex("83c001")),
          "admit", lambda m: m.get("direct_ret_block") is False
@@ -13708,6 +14545,12 @@ def effect_selftest():
     return 0 if not failed else 1
 
 
+def effect_member_item(item):
+    """Worker task: one candidate of `effect_scan`, answer in the same form as the serial loop."""
+    va, facts, allow_calls, direct = item
+    return effect_member(va, facts, allow_calls=allow_calls, direct=direct)
+
+
 def effect_scan(allow_calls=False, direct=False):
     """Every untranslated body the effect stand can carry, refused ones counted by reason."""
     tags = [tag for tag, _pred, _why in REFUSALS]
@@ -13715,10 +14558,12 @@ def effect_scan(allow_calls=False, direct=False):
     if error:
         return None, error
     cands, _census, _known = result
+    items = [(item["va"], item.get("facts"), allow_calls, direct) for item in cands]
+    # `guest_abi` costs ~1 s per accepted body; `workers.run` keeps input order, so the
+    # cached row list is byte-identical to the serial scan (BFMC_WORKERS=1 restores it).
+    answers = workers.run("accel:effect_member_item", items, workers=None, chunk=1)
     members, refused = [], {}
-    for item in cands:
-        member, why = effect_member(item["va"], item.get("facts"), allow_calls=allow_calls,
-                                    direct=direct)
+    for member, why in answers:
         if member is None:
             key = why.split(":")[0].split(" (")[0]
             refused[key] = refused.get(key, 0) + 1
@@ -13730,7 +14575,7 @@ def effect_scan(allow_calls=False, direct=False):
 def effect_queue(refresh=False, direct=False):
     """The scanned queue, cached: the scan decodes every body and takes minutes."""
     path = EFFECT_DIRECT_QUEUE if direct else EFFECT_QUEUE
-    version = decode_stamp() + ("+direct-v5" if direct else "") + "+argbounds-v2"
+    version = decode_stamp() + ("+direct-v5" if direct else "") + "+argbounds-v3"
     if not refresh and path.exists():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -13854,6 +14699,90 @@ def effect_row(member):
         tail += array("pops", lambda row: f"{int(row.get('pops', 0))}u")
         tail += array("ecx", lambda row: f"{int(row.get('ecx', 0))}u")
         tail += array("edx", lambda row: f"{int(row.get('edx', 0))}u")
+    loop_start = member.get("arg_loop_start")
+    loop_step = int(member.get("arg_loop_step", 0) or 0)
+    use_loop = loop_start is not None and loop_step != 0
+    pw = [int(v) for v in (member.get("ptr_windows") or [])]
+    hm = int(member.get("direct_host_mask", 0) or 0)
+    hm_extra = [int(v) for v in (member.get("direct_extra_host_masks") or [])]
+    any_hm = bool(hm or any(hm_extra))
+    if pw or use_loop or any_hm:
+        if len(pw) > EFFECT_MAX_PTR_WINDOWS:
+            return None
+        # Rows carrying global pointer words spell the whole lever tail from `arg_node`
+        # onward, so positional initialisation cannot drift: every field between the first
+        # argument node and the window array is written explicitly.
+        nodes_list = list(nodes)
+        node0 = f"{nodes_list[0]}u" if len(nodes_list) > 0 else "kEffectNoArg"
+        node1 = f"{nodes_list[1]}u" if len(nodes_list) > 1 else "kEffectNoArg"
+        node2 = f"{nodes_list[2]}u" if len(nodes_list) > 2 else "kEffectNoArg"
+        dv = int(member.get("direct_va", 0) or 0)
+        if dv:
+            d_size = int(member.get("size", 0))
+            d_args = int(member.get("direct_args", 0))
+            d_pops = int(member.get("direct_pops", 0))
+            d_ecx = int(member.get("direct_ecx", 0))
+            d_edx = int(member.get("direct_edx", 0))
+            d_calls = int(member.get("direct_calls", 1))
+        else:
+            d_size = d_args = d_pops = d_ecx = d_edx = 0
+            d_calls = 1
+        flags = int(member.get("direct_dynamic", 0) or 0)
+        if member.get("direct_ret_block"):
+            flags |= 0x40
+        if dv and not multi:
+            extra = []
+        elif multi:
+            extra = dt[1:]
+        else:
+            extra = []
+        target_count = len(dt) if multi else 0
+        tail = (f", kEffectNoNode, {node0}, {dv:#010x}u, {d_size}u, {d_args}u, "
+                f"{d_pops}u, {d_ecx}u, {d_edx}u, {d_calls}u, {flags}u, "
+                f"{int(member.get('arg_node_offset', 0) or 0)}u, "
+                f"{int(member.get('field_word_base', 0) or 0)}u, "
+                f"{int(member.get('arg_node_zero_mod', 0) or 0)}u, "
+                f"{int(member.get('window_lane1', 0) or 0)}u, "
+                f"{int(member.get('rotate_stride', 0) or 0)}u, "
+                f"{node1}, {node2}, {len(pf)}u")
+        for i in range(EFFECT_MAX_PTR_FIELDS):
+            if i < len(pf):
+                entry = pf[i]
+                kind = 0 if entry["kind"] == "self" else int(entry["slot"]) + 1
+                tail += f", {kind}u, {int(entry['off']):#x}u"
+            else:
+                tail += ", 0u, 0x0u"
+        tail += f", {len(zf)}u"
+        for i in range(EFFECT_MAX_ZERO_FIELDS):
+            tail += f", {zf[i]:#x}u" if i < len(zf) else ", 0u"
+        tail += f", {amb}u, {target_count}u"
+
+        def array(field, fmt):
+            vals = [fmt(row) for row in extra]
+            vals += ["0u"] * (7 - len(vals))
+            return ", {" + ", ".join(vals) + "}"
+
+        tail += array("target", lambda row: f"{int(row['target']):#010x}u")
+        tail += array("args", lambda row: f"{int(row.get('args', 0))}u")
+        tail += array("pops", lambda row: f"{int(row.get('pops', 0))}u")
+        tail += array("ecx", lambda row: f"{int(row.get('ecx', 0))}u")
+        tail += array("edx", lambda row: f"{int(row.get('edx', 0))}u")
+        spelled_pw = [f"{v:#010x}u" for v in pw]
+        spelled_pw += ["0u"] * (EFFECT_MAX_PTR_WINDOWS - len(pw))
+        tail += f", {len(pw)}u, {{{', '.join(spelled_pw)}}}"
+        if use_loop:
+            start_slot = int(loop_start)
+            if not 0 <= start_slot <= 5:
+                return None
+            tail += f", {start_slot}u, {loop_step}"
+        if any_hm or multi:
+            if not use_loop:
+                tail += ", 254u, 0"
+            tail += f", {hm}u"
+            if multi:
+                vals = [f"{v}u" for v in hm_extra]
+                vals += ["0u"] * (7 - len(vals))
+                tail += ", {" + ", ".join(vals) + "}"
     return (f"    {{{member['va']:#010x}u, reinterpret_cast<uintptr_t>(&rc::obj::"
             f"{member['name']}),\n"
             f"     \"{member['slug']}\", \"{member['name']}\", "
@@ -13861,10 +14790,40 @@ def effect_row(member):
             f"     {{{spelled}}}, {member.get('imm', 0):#010x}u, {{{replayed}}}{tail}}},\n")
 
 
+def effect_table_span(text):
+    """(open brace index, newline before the closing brace) of one table block.
+
+    EV-8228: handles the legacy `std::vector<EffectMember> kCompareEffectFamily = {` and a
+    chunk `const EffectMember kCompareEffectFamily_N[] = {`.
+    """
+    for opener in (EFFECT_TABLE, "const EffectMember kCompareEffectFamily_"):
+        try:
+            start = text.index(opener)
+        except ValueError:
+            continue
+        open_brace = text.index("{", start)
+        match = re.search(r"\n[ \t]*\};", text[open_brace:])
+        if match is None:
+            raise ValueError("effect member table has no closing brace")
+        close = open_brace + match.start()
+        return open_brace, close
+    raise ValueError("no Effect member table block in this text")
+
+
+def effect_row_count(text):
+    """The number of member rows in one table block (for balancing chunk appends)."""
+    open_brace, close = effect_table_span(text)
+    return len(re.findall(r"(?m)^    \{0x[0-9a-fA-F]{8}u,", text[open_brace:close]))
+
+
+def effect_table_has_name(text, name):
+    open_brace, close = effect_table_span(text)
+    return f'"{name}"' in text[open_brace:close]
+
+
 def append_effect_row(text, row):
     """Inserts one member row just before the effect table's closing brace."""
-    start = text.index(EFFECT_TABLE)
-    close = text.index("\n};", start)
+    _open_brace, close = effect_table_span(text)
     return text[:close + 1] + row + text[close + 1:]
 
 
@@ -13879,8 +14838,7 @@ def drop_effect_row(text, name):
     otherwise cut the row in half.
     """
     marker = f'"{name}"'
-    start = text.index(EFFECT_TABLE)
-    close = text.index("\n};", start)
+    start, close = effect_table_span(text)
     try:
         at = text.index(marker, start, close)
     except ValueError:
@@ -13935,7 +14893,7 @@ def drop_effect_row(text, name):
     raise AssertionError(f"drop_effect_row: the row for {name} does not close inside the table")
 
 
-def rollback_effect_scaffold(name, va, ns="obj"):
+def rollback_effect_scaffold(name, va, ns="obj", refresh=True):
     """Take one scaffolded body back out of the tree, idempotently.
 
     A row dropped from the stand while its translation stays registered leaves
@@ -13952,22 +14910,31 @@ def rollback_effect_scaffold(name, va, ns="obj"):
         cpp.unlink()
         removed.append(".cpp")
 
-    header = FUNC_DIR / cycle.NS_HEADER[ns]
+    # EV-8228: Effect declarations live in obj_effects.h, not in the precompiled obj.h.
+    header_name = "obj_effects.h" if ns == "obj" and name.startswith("RCF_Obj_Effect") else cycle.NS_HEADER[ns]
+    header = FUNC_DIR / header_name
     if header.exists():
         original = header.read_text(encoding="utf-8")
-        out = [line for line in original.splitlines()
-               if info not in line and name not in line
-               and not line.strip().startswith(f"// {va:#010x}")]
-        cleaned, blank = [], False
-        for line in out:
-            if not line.strip():
-                if blank:
-                    continue
-                blank = True
-            else:
-                blank = False
-            cleaned.append(line)
-        text = "\n".join(cleaned) + "\n"
+        # Drop the declaration block for this body and collapse only the double blank
+        # its removal leaves behind; the rest of the header's spacing stays byte-exact
+        # so a rollback restores the file it had before `add`.
+        out = []
+        blank_seen = False
+        gap = False
+        for line in original.splitlines():
+            drop = (info in line or name in line
+                    or line.strip().startswith(f"// {va:#010x}"))
+            if drop:
+                gap = True
+                continue
+            is_blank = not line.strip()
+            if is_blank and blank_seen and gap:
+                gap = False
+                continue
+            out.append(line)
+            blank_seen = is_blank
+            gap = False
+        text = "\n".join(out) + "\n"
         if text != original:
             write_text(header, text)
             removed.append("header")
@@ -13992,12 +14959,20 @@ def rollback_effect_scaffold(name, va, ns="obj"):
             write_text(cmake, text)
             removed.append("cmake")
 
-    table = effect_table_path()
-    if table.exists():
+    try:
+        tables = [path for path in effect_table_parts() if path.exists()]
+    except OSError:
+        tables = []
+    dropped = False
+    for table in tables:
         original = table.read_text(encoding="utf-8")
         text = original.replace("\r\n", "\n")
         marker = chr(34) + name + chr(34)
-        if marker in text:
+        try:
+            has_row = marker in text and effect_table_has_name(text, name)
+        except ValueError:
+            has_row = False
+        if has_row:
             try:
                 updated = drop_effect_row(text, name)
             except (ValueError, AssertionError) as exc:
@@ -14006,7 +14981,10 @@ def rollback_effect_scaffold(name, va, ns="obj"):
                 updated = None
             if updated is not None:
                 write_text(table, updated)
+                dropped = True
                 removed.append("row")
+    if dropped and refresh:
+        refresh_stand_split("rollback")
     if removed:
         print(f"[rollback] took back scaffold for {name} ({va:#010x}): "
               f"{', '.join(removed)}")
@@ -14036,34 +15014,75 @@ def silence_unused_parameters(proto, lines):
                           for name in missing]
 
 
+def refresh_stand_split(label="stand"):
+    """Repairs the generated split after a direct write of the effect table.
+
+    On a split tree `diff_stand.h` is an output of `standsplit.py`: a row appended or
+    dropped in place leaves the units and the generated header disagreeing, and the next
+    `--check` fails even though the build is right.  Repair it in the same step so the
+    writer never has to remember the second command.
+    """
+    try:
+        parts = effect_table_parts()
+    except (OSError, SystemExit):
+        return
+    if len(parts) != 1 or parts[0].name != "diff_stand.h":
+        return
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "standsplit.py"), "--write"],
+        cwd=ROOT, capture_output=True, text=True)
+    if proc.returncode != 0:
+        message = f"[{label}] standsplit --write failed: {proc.stdout}{proc.stderr}"
+        print(message, file=sys.stderr)
+        raise RuntimeError(message)
+
+
 def append_effect_rows(placed, failed, label):
-    """Append one row per member. None when a body has more constants than the block replays."""
-    path = effect_table_path()
-    text = read_text(path)
+    """Append one row per member. None when a body has more constants than the block replays.
+
+    EV-8228: on the split tree a row goes into the chunk with the fewest rows, so a wave
+    spreads over the eight small TUs instead of recompiling one growing file.
+    """
+    parts = effect_table_parts()
+    originals = {path: read_text(path) for path in parts}
+    texts = dict(originals)
     for member in placed:
         row = effect_row(member)
         if row is None:
             print(f"[{label}] {member['va']:#010x} is refused: {member['imms_dropped']} "
                   f"constant(s) beyond the {EFFECT_MAX_IMMS} the block replays", file=sys.stderr)
             return None
-        text = append_effect_row(text, row)
-    write_text(path, text)
+        # Appending a row that is already in the table doubles its probe: VerifyPatchLayer
+        # then reports one probe too many and refuses the whole stand.
+        if any(effect_table_has_name(texts[path], member["name"]) for path in parts):
+            print(f"[{label}] {member['va']:#010x} {member['name']} already has a row; skipped",
+                  file=sys.stderr)
+            continue
+        target = min(parts, key=lambda path: effect_row_count(texts[path]))
+        texts[target] = append_effect_row(texts[target], row)
+    for path in parts:
+        if texts[path] != originals[path]:
+            write_text(path, texts[path])
+    refresh_stand_split(label)
     return list(placed)
 
 
-def _stand_subset(base, subset):
-    """`base` -- the stand with no batch row -- carrying exactly `subset`'s rows.
+def _stand_subset(base_parts, subset):
+    """`base_parts` -- the stand with no batch row -- carrying exactly `subset`'s rows.
 
-    Rows are inserted through `append_effect_row`, so the result keeps the same closing brace
-    the table had. None when a member has more constants than the block can replay.
+    Rows are inserted through `append_effect_row` into the smallest chunk, so the result
+    keeps the same closing brace the table had. None when a member has more constants than
+    the block can replay.
     """
-    text = base
+    texts = dict(base_parts)
+    parts = list(texts)
     for member in subset:
         row = effect_row(member)
         if row is None:
             return None
-        text = append_effect_row(text, row)
-    return text
+        target = min(parts, key=lambda path: effect_row_count(texts[path]))
+        texts[target] = append_effect_row(texts[target], row)
+    return texts
 
 
 def global_stand_failure(out):
@@ -14113,6 +15132,32 @@ def effect_culprits(out):
     return sorted(rows)
 
 
+def veh_fault_culprits(out, members):
+    """Map a patch-layer VEH `eip=` back to the Effect member whose bytes hold it.
+
+    A fault inside a probe's original bytes carries no `MISMATCH` and no `row=`,
+    only `[veh] at <addr> ... eip=<eip>`.  Matching that eip against the VA range of
+    the batch members names the body to drop instead of rolling the whole batch back.
+    Cascading faults in the runtime (eip outside every member range) are ignored.
+    """
+    rows = set()
+    for line in out.splitlines():
+        if not line.startswith("[veh] at "):
+            continue
+        m = re.search(r"\beip=([0-9A-Fa-f]+)", line)
+        if not m:
+            continue
+        eip = int(m.group(1), 16)
+        for member in members:
+            va = int(member["va"])
+            size = int(member.get("size")
+                       or member.get("member", {}).get("size") or 0)
+            if size > 0 and va <= eip < va + size:
+                rows.add(member["name"])
+                break
+    return sorted(rows)
+
+
 def verify_effect_rows(placed, failed, label):
     """Build, run the diff, and let it name any row to drop -- returns (survivors, out, code).
 
@@ -14125,35 +15170,49 @@ def verify_effect_rows(placed, failed, label):
     """
     survivors = list(placed)
     out, code = "", 1
-    base = None
+    base_parts = None
     try:
-        base = read_text(effect_table_path())
+        parts = effect_table_parts()
+        base_parts = {path: read_text(path) for path in parts}
         for member in placed:
-            base = drop_effect_row(base, member["name"])
+            for path in parts:
+                while effect_table_has_name(base_parts[path], member["name"]):
+                    base_parts[path] = drop_effect_row(base_parts[path], member["name"])
     except (OSError, ValueError, AssertionError) as exc:
-        base = None
+        base_parts = None
         print(f"[{label}] no clean base table ({exc}); an unattributed failure rolls the "
               f"batch back")
 
     def restore_table(subset):
-        if base is None:
+        if base_parts is None:
             return
         try:
-            restored = _stand_subset(base, subset)
+            restored = _stand_subset(base_parts, subset)
         except (ValueError, AssertionError) as exc:
             print(f"[{label}] cannot rebuild stand table: {exc}")
             return
         if restored is not None:
-            write_text(effect_table_path(), restored)
+            for path, text in restored.items():
+                if text != base_parts[path]:
+                    write_text(path, text)
+            for path, text in base_parts.items():
+                if path not in restored and text != read_text(path):
+                    write_text(path, text)
+            refresh_stand_split(label)
 
     def roll_back(members, why):
+        touched = False
         for member in members:
-            rollback_effect_scaffold(member["name"], member["va"], member.get("ns", "obj"))
-        restore_table([])
+            touched = bool(rollback_effect_scaffold(
+                member["name"], member["va"], member.get("ns", "obj"), refresh=False)) or touched
+        if base_parts is not None:
+            restore_table([])
+        elif touched:
+            refresh_stand_split(label)
         print(f"[{label}] rolled back {len(members)} scaffold(s): {why}")
 
     rounds = 0
-    max_rounds = max(3, min(len(placed) + 1, 12))
+    max_rounds = max(3, min(len(placed) + 1, 30))
     while True:
         rounds += 1
         if rounds > max_rounds:
@@ -14176,6 +15235,10 @@ def verify_effect_rows(placed, failed, label):
                    for member in survivors}
         culprits = [by_stem.get(name, name) for name in effect_culprits(out)]
         culprits = [name for name in culprits if name in named]
+        if not culprits:
+            culprits = veh_fault_culprits(out, survivors)
+            if culprits:
+                print(f"[{label}] VEH eip attributes the fault to: {', '.join(culprits)}")
 
         if global_bad:
             print(f"[{label}] patch layer / stand infrastructure failed "
@@ -14188,10 +15251,10 @@ def verify_effect_rows(placed, failed, label):
             return None, out, code
 
         if not culprits:
-            if base is not None:
+            if base_parts is not None:
                 restore_table(survivors)
             reasons = [ln for ln in out.splitlines()
-                       if ln.startswith("MISMATCH ") or "[veh]" in ln
+                       if ln.strip().startswith("MISMATCH ") or "[veh]" in ln
                        or ln.startswith("[diff] FAIL") or " FAULT at " in ln
                        or ": image CRC " in ln]
             fault_lines = []
@@ -14212,12 +15275,25 @@ def verify_effect_rows(placed, failed, label):
             roll_back(survivors, "unattributed diff failure")
             return None, out, code
 
+        cause = [ln for ln in out.splitlines()
+                 if any(n.lower() in ln.lower() for n in culprits)
+                 and (ln.strip().startswith("MISMATCH ") or "[veh]" in ln
+                      or ln.startswith("[diff] ") or " FAULT at " in ln)]
+        for line in cause[:12]:
+            print(f"[{label}]   {line[:220]}")
+        if len(cause) > 12:
+            print(f"[{label}]   ... {len(cause) - 12} more attribution line(s)")
+        touched = False
         for name in culprits:
             member = named[name]
             failed += [(member["va"], "diff")]
-            rollback_effect_scaffold(member["name"], member["va"], member.get("ns", "obj"))
+            touched = bool(rollback_effect_scaffold(
+                member["name"], member["va"], member.get("ns", "obj"), refresh=False)) or touched
         survivors = [member for member in survivors if member["name"] not in culprits]
-        restore_table(survivors)
+        if base_parts is not None:
+            restore_table(survivors)
+        elif touched:
+            refresh_stand_split(label)
         print(f"[{label}] dropped {len(culprits)} row(s) the diff named: {', '.join(culprits)}")
         if not survivors:
             print(f"[{label}] no member survived the diff")

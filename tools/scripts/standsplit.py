@@ -43,8 +43,11 @@ files of the families it did not touch.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
+import tempfile
+import time
 import zlib
 from pathlib import Path
 
@@ -120,8 +123,31 @@ def eol_of(text: str) -> str:
 def write_if_changed(path: Path, text: str) -> bool:
     if path.exists() and read(path) == text:
         return False
-    path.write_text(text, encoding="utf-8", newline="")
-    return True
+    # Write to a sibling temp file and replace atomically with retries: a rollback
+    # re-emits the generated header hundreds of times and a scanner holding it open
+    # for a moment used to make a direct write fail with EINVAL (Errno 22).
+    data = text.encode("utf-8")
+    last = None
+    for attempt in range(8):
+        tmp = None
+        try:
+            fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp",
+                                        dir=str(path.parent))
+            os.close(fd)
+            tmp = Path(name)
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+            return True
+        except OSError as exc:
+            last = exc
+            if tmp is not None:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            if attempt < 7:
+                time.sleep(0.2 * (attempt + 1))
+    raise last
 
 
 def rel(path: Path) -> str:

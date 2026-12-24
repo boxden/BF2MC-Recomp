@@ -101,13 +101,19 @@ FJCC = {"ja": "({a} > {b})", "jnbe": "({a} > {b})",
         "jnp": "(!isnan({a}) && !isnan({b}))", "jpo": "(!isnan({a}) && !isnan({b}))"}
 
 
-def classify_abi(raw):
+def classify_abi(raw, callee=False):
     """Map the CFG-derived ABI record onto the conventions the runtime can call.
 
     `raw` is `accel.guest_abi(va)` or None when the CFG cannot prove an epilogue. A
     convention this runtime has no adapter for is returned as `kind == "unsupported"` with
     the reason kept: the draft marks it in a TODO instead of guessing or silently zeroing an
     incoming register. See `recomp.h` (Abi) and `guest_call.cpp` (stubs) for the contracts.
+
+    `callee=True` is for a call site whose EAX result is dead: a callee flagged `eax` only
+    because one path returns the caller's residue (a guarded forwarder whose null path
+    skips the tail call) does not need an adapter for that residue -- the call's return
+    value is dropped by the caller before it is read. Any other incoming register, or a
+    live EAX, stays unsupported.
     """
     if raw is None:
         return None
@@ -125,6 +131,8 @@ def classify_abi(raw):
                             f"stack_words={raw.get('stack_words')})")
         return model
     extra = [r for r in ("eax", "ebx", "esi", "edi", "ebp") if raw.get(r)]
+    if callee and extra == ["eax"]:
+        extra = []
     if extra:
         model.update(kind="unsupported", reason=f"reads incoming {', '.join(extra)}")
         return model
@@ -182,6 +190,92 @@ def classify_abi(raw):
     return model
 
 
+_TRANSLATED_ABI = None
+
+
+def _proto_arity(proto):
+    """Number of parameters in a translation prototype, or None when it cannot be read."""
+    if "(" not in proto or ")" not in proto:
+        return None
+    inside = proto[proto.index("(") + 1:proto.rindex(")")].strip()
+    if not inside or inside == "void":
+        return 0
+    depth, count = 0, 1
+    for ch in inside:
+        if ch in "(<[":
+            depth += 1
+        elif ch in ")>]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            count += 1
+    return count
+
+
+def translated_abi_model(target):
+    """The contract the runtime already exposes for a translated callee, or None.
+
+    A translated function's `Abi::k...` in its `kInfo` is the contract its stub and the
+    patch layer implement -- e.g. 0x00288c40 is `kThiscall2` although its own null path
+    returns the caller's EAX residue (EV-0437): the translation answers 0 there. A call
+    site must follow the translated contract, not the raw CFG heuristic that flags the
+    residue as an incoming argument. `stack_args` is the words the caller pushes: the
+    `pops` of a callee-popped convention, the prototype arity for cdecl.
+    """
+    global _TRANSLATED_ABI
+    if _TRANSLATED_ABI is None:
+        table = {}
+        try:
+            rows = A.translation_index()
+        except Exception:
+            rows = []
+        for row in rows:
+            table[row["va"]] = row
+        _TRANSLATED_ABI = table
+    row = _TRANSLATED_ABI.get(target)
+    if not row:
+        return None
+    abi = row.get("abi") or ""
+    m = re.fullmatch(r"k(Cdecl|Stdcall|Thiscall(\d*)|Fastcall(\d*))", abi)
+    if not m:
+        return None
+    kind = re.sub(r"\d+$", "", m.group(1)).lower()
+    n = int(m.group(2) or m.group(3)) if (m.group(2), m.group(3)) != (None, None) else None
+    model = dict(kind="unsupported", reason=f"translated Abi::{abi}", pops=0,
+                 stack_args=0, ecx=False, edx=False, eax=False, ebx=False, esi=False,
+                 edi=False, ebp=False)
+    if kind == "cdecl":
+        arity = _proto_arity(row.get("proto") or "")
+        if arity is None:
+            return None
+        model.update(kind="cdecl", stack_args=arity)
+        return model
+    if kind == "stdcall":
+        if n is None or n == 0:
+            return None
+        model.update(kind="stdcall", pops=n, stack_args=n)
+        return model
+    if kind == "thiscall":
+        if n is None:
+            return None
+        if n == 0:
+            model.update(kind="thiscall0", ecx=True)
+        elif n <= 10:
+            model.update(kind="thiscallN", ecx=True, pops=n, stack_args=n)
+        else:
+            return None
+        return model
+    # fastcall
+    if n == 0:
+        model.update(kind="fastcall0", edx=True)
+    elif n == 1:
+        model.update(kind="fastcall1", ecx=True, edx=True, stack_args=1)
+    elif 2 <= n <= 10:
+        model.update(kind="fastcallN", ecx=True, edx=True, pops=n, stack_args=n)
+    else:
+        return None
+    return model
+
+
 def abi_need(model):
     """Stack words a supported call to `model` takes from the caller's run."""
     kind = model["kind"]
@@ -220,6 +314,7 @@ class Draft:
         self.listing: list[str] = []
         self.aliases: list[str] = []
         self.frame: dict[int, str] = {}            # slot -> the C type it is written as
+        self.frame_defined: dict[int, int] = {}    # slot -> bytes actually written (partial writes leave stack residue above)
         self.args: dict[int, int] = {}
         self.regs: set[str] = set()
         self.f32: set[str] = set()                 # XMM lanes held as `float`
@@ -271,6 +366,7 @@ class Draft:
         self.addr_map: dict[int, object] = {}      # address -> decoded instruction
         self.pending: dict[int, list[tuple]] = {}  # branch-target -> incoming stack snapshots
         self.can_fallthrough = True                # the previous listing instruction can fall here
+        self.linear_reachable = True               # the linear cursor has a real predecessor
         self.no_epilogue = False                   # no `ret`/`jmp` inside the recorded size
 
     def stack_snapshot(self):
@@ -278,6 +374,16 @@ class Draft:
         return (tuple(self.pushed), self.argbase, tuple(self.saves),
                 frozenset(self.saves_restored), self.esp, self.homeslot_open,
                 self.homeslot_pending)
+
+    def epilogue_leaf(self, address):
+        """True when the code from `address` only pops plain registers and returns."""
+        for x in self.insns:
+            if x.address < address:
+                continue
+            if x.mnemonic == "pop" and "[" not in x.op_str:
+                continue
+            return x.mnemonic.startswith("ret")
+        return False
 
     def restore_stack(self, state, saved_restored=None):
         pushed, argbase, saves, restored, esp, homeslot_open, homeslot_pending = state
@@ -304,15 +410,28 @@ class Draft:
         incoming = self.pending.pop(insn.address, None)
         if incoming is None:
             return
-        if self.can_fallthrough:
+        if self.can_fallthrough and self.linear_reachable:
             incoming.append(self.stack_snapshot())
         first = incoming[0]
         if any(s[0] != first[0] or s[1] != first[1] or s[2] != first[2]
                or s[4] != first[4] or s[5] != first[5] or s[6] != first[6]
                for s in incoming[1:]):
+            if self.epilogue_leaf(insn.address):
+                # The block only restores saved registers and returns: the incoming edges
+                # already emitted their own assignments to the value registers. Prefer the
+                # edge with the fewest unhanded stack words so the pop pairing and `ret`
+                # check still see a coherent run.
+                def leftover(s):
+                    return max(0, len(s[0]) - (s[1] if s[1] is not None else len(s[0])))
+
+                best = min(incoming, key=leftover)
+                self.restore_stack(best, set().union(*(s[3] for s in incoming)))
+                self.linear_reachable = True
+                return
             self.todo(f"join at {tag}: stack state differs across branches", tag)
         restored = set().union(*(s[3] for s in incoming))
         self.restore_stack(first, restored)
+        self.linear_reachable = True
 
     # `flag` holds the live condition as (subject, compared-to). Only a `cmp`/`test` can
     # answer every conditional mnemonic; arithmetic answers just ZF and SF, so it says so
@@ -494,10 +613,38 @@ class Drafter:
                     d.frame[disp] = ("union", max(size, seen[1]))
                 elif size > seen[1]:
                     d.frame[disp] = (seen[0], size)
+                if store:
+                    d.frame_defined[disp] = max(d.frame_defined.get(disp, 0), size)
+                else:
+                    defined = d.frame_defined.get(disp, 0)
+                    if 0 < defined < size:
+                        d.todo(f"read of {size} B from frame slot [ebp{disp:+d}] at {insn.address:X} "
+                               f"after only {defined} B of it was written: the upper bytes are stack residue",
+                               f"{insn.address:X}")
                 return d.slot_access(disp, kind)
-            d.args.setdefault(disp, size)
-            value = d.arg(disp)
-            return value if store else mask_width(value, size)
+            # [ebp+disp] above 8 may be sub-word or straddle two words; the draft
+            # keeps the caller's words separately, so the read extracts the bytes
+            # from the word(s) it actually covers instead of masking the word base.
+            # EV-8203: 0x15ad9c read `[ebp+9]` as `arg1 & 0xFFu`.
+            lo = disp // 4 * 4
+            off = disp - lo
+            need_words = (off + size + 3) // 4
+            for k in range(need_words):
+                d.args.setdefault(lo + 4 * k, 4)
+            if need_words > 2 or size > 4:
+                return None
+            value = d.arg(lo)
+            if store:
+                return value if off == 0 else None
+            if need_words == 1:
+                if off == 0:
+                    return mask_width(value, size)
+                return f"(({value} >> {8 * off}u) & {self.imm((1 << (8 * size)) - 1)})"
+            if size == 4 and need_words == 2:
+                low = f"({value} >> {8 * off}u)"
+                high = f"({d.arg(lo + 4)} << {8 * (4 - off)}u)"
+                return f"(({low} | {high}) & 0xFFFFFFFFu)"
+            return None
         if base == "esp":
             # `[esp + k]` is entry-relative `k + esp`: every push, pop, `add esp` and
             # resolved call moves the pointer, so the offset has to be tracked or a
@@ -538,21 +685,28 @@ class Drafter:
             if rel % 4:
                 return None
             if store:
-                # Writing a word below the tracked stack top is the body's own
-                # spill slot (`mov [esp], eax` after a `sub esp,4`): model it as
-                # a typed local keyed by that entry-relative offset.
-                kind = "float" if typ == "float" else "int"
-                key = 0x8000 - rel
-                seen = d.frame.get(key)
-                if seen is None:
-                    d.frame[key] = (kind, size)
-                elif seen[0] != kind and seen[0] != "union":
-                    d.frame[key] = ("union", max(size, seen[1]))
-                elif seen[0] == "union":
-                    d.frame[key] = ("union", max(size, seen[1]))
-                elif size > seen[1]:
-                    d.frame[key] = (seen[0], size)
-                return d.slot_access(key, kind)
+                if rel <= 0:
+                    # Writing a word at or below the tracked stack top is the body's own
+                    # spill slot (`mov [esp], eax` after `sub esp,4`): model it as
+                    # a typed local keyed by that entry-relative offset.
+                    kind = "float" if typ == "float" else "int"
+                    key = 0x8000 - rel
+                    seen = d.frame.get(key)
+                    if seen is None:
+                        d.frame[key] = (kind, size)
+                    elif seen[0] != kind and seen[0] != "union":
+                        d.frame[key] = ("union", max(size, seen[1]))
+                    elif seen[0] == "union":
+                        d.frame[key] = ("union", max(size, seen[1]))
+                    elif size > seen[1]:
+                        d.frame[key] = (seen[0], size)
+                    d.frame_defined[key] = max(d.frame_defined.get(key, 0), size)
+                    return d.slot_access(key, kind)
+                # A positive entry-relative offset is a caller-argument slot: a
+                # store there aliases the argument name, not a private spill
+                # (`mov [esp+0x10], esi` while esi/edi are pushed writes arg2,
+                # and a later `movzx eax, byte [esp+0xc]` after the pops reads it).
+                # Falling through to the argument branch below keeps that alias.
             if rel == 0:
                 # Entry-relative zero is the return address; it has no source name.
                 return None
@@ -567,6 +721,11 @@ class Drafter:
             if key not in d.frame:
                 return None
             kind = "float" if typ == "float" else "int"
+            defined = d.frame_defined.get(key, 0)
+            if 0 < defined < size:
+                d.todo(f"read of {size} B from stack spill [esp+{rel}] at {insn.address:X} "
+                       f"after only {defined} B of it was written: the upper bytes are stack residue",
+                       f"{insn.address:X}")
             return d.slot_access(key, kind)
         parts = []
         if base:
@@ -1075,6 +1234,24 @@ def push_capture(insns, md):
                 seen_call = True
                 if depth >= 1 and wrote:
                     addrs.add(insn.address)       # delivered to this call as an argument
+                    break
+                if depth >= 1 and regs & {"eax", "ecx", "edx"}:
+                    # A call between the push and the word's consumer clobbers the volatile
+                    # register the word names: `push eax; call 0x1a5700; mov ecx,eax;
+                    # call 0x1a4e10` (0x001a8c80) passed the helper's return value where the
+                    # original passed the pushed word. A word this call itself takes as an
+                    # argument is read before the clobber; only a word the call leaves on
+                    # the stack below its own arguments needs the binding at the push.
+                    target = ops[0].imm & 0xFFFFFFFF \
+                        if ops and ops[0].type == OP_IMM else None
+                    written = None
+                    if target is not None:
+                        tm = classify_abi(A.guest_abi(target))
+                        if tm is not None and tm["kind"] != "unsupported":
+                            written = abi_need(tm)
+                    if written is None or depth > written:
+                        addrs.add(insn.address)
+                        break
                 continue
             if nxt == "pop":
                 depth -= 1
@@ -1217,6 +1394,7 @@ def draft(va, cap=None):
         render(d, dr, insn, adapters)
         if insn.mnemonic in ("jmp", "ret", "int3", "ud2", "hlt"):
             d.can_fallthrough = False
+            d.linear_reachable = False
         # An unconditional tail branch ends one path, not the listing: the blocks laid out
         # after it (the epilogue a conditional branch targets, for instance) still belong to
         # the body and must be rendered or their labels dangle.
@@ -2770,6 +2948,70 @@ def materialize_homeslot(d, tag):
     return value
 
 
+EAX_READ_NAMES = ("eax", "ax", "al", "ah")
+
+
+def eax_dead_after(d, addr):
+    """True when no path from `addr` reads the call's EAX result before redefining it."""
+    by_addr = {insn.address: insn for insn in d.insns}
+    if addr not in by_addr:
+        return False
+    succ = {}
+    use = {}
+    defines = {}
+    for insn in d.insns:
+        a = insn.address
+        out = []
+        m = insn.mnemonic.lower()
+        nxt = a + insn.size
+        if m.startswith("ret") or m in ("int", "int3", "ud2", "hlt"):
+            pass
+        elif m == "jmp":
+            if insn.operands and insn.operands[0].type == OP_IMM:
+                target = insn.operands[0].imm & 0xFFFFFFFF
+                if target in by_addr:
+                    out.append(target)
+                else:
+                    out.append(None)            # leaves the body, EAX observable
+        elif m.startswith("j") or m.startswith("loop"):
+            if insn.operands and insn.operands[0].type == OP_IMM:
+                target = insn.operands[0].imm & 0xFFFFFFFF
+                if target in by_addr:
+                    out.append(target)
+            if nxt in by_addr:
+                out.append(nxt)
+            else:
+                out.append(None)
+        else:
+            if nxt in by_addr:
+                out.append(nxt)
+            else:
+                out.append(None)
+        succ[a] = out
+        try:
+            reads, writes = insn.regs_access()
+            rn = {insn.reg_name(x) for x in reads}
+            wn = {insn.reg_name(x) for x in writes}
+        except Exception:
+            return False
+        use[a] = any(n in rn for n in EAX_READ_NAMES)
+        defines[a] = "eax" in wn and not any(n in wn for n in ("ax", "al", "ah"))
+    live_in = {a: True for a in by_addr}
+    changed = True
+    while changed:
+        changed = False
+        for a in reversed(list(by_addr)):
+            live_out = any(live_in.get(s, True) for s in succ[a]) if succ[a] else True
+            live = use[a] or (live_out and not defines[a])
+            if live != live_in[a]:
+                live_in[a] = live
+                changed = True
+    for s in succ.get(addr, []):
+        if s is None or live_in.get(s, True):
+            return False
+    return bool(succ.get(addr))
+
+
 def call(d, dr, insn, adapters, tag):
     ops = insn.operands
     d.forget_volatile()                              # a call clobbers EAX, ECX and EDX
@@ -2782,7 +3024,25 @@ def call(d, dr, insn, adapters, tag):
         d.esp = None
         return
     raw_t = A.guest_abi(target)
-    tm = classify_abi(raw_t)
+    tr_t = translated_abi_model(target)
+    tm = None
+    if raw_t is None:
+        tm = tr_t
+    else:
+        raw_m = classify_abi(raw_t)
+        if raw_m["kind"] != "unsupported":
+            tm = tr_t if tr_t is not None else raw_m
+        elif tr_t is not None and raw_t.get("eax") \
+                and not any(raw_t.get(k) for k in ("ebx", "esi", "edi", "ebp")) \
+                and eax_dead_after(d, insn.address):
+            # A translated callee whose own null path returns the caller's EAX residue
+            # (EV-0437) is called through the ABI its translation registered -- valid only
+            # when the caller drops the result before reading EAX.
+            tm = tr_t
+        else:
+            passthrough_eax = bool(raw_t.get("eax")
+                                   and eax_dead_after(d, insn.address))
+            tm = classify_abi(raw_t, callee=passthrough_eax)
     legacy_cdecl = False
     if raw_t is None:
         # No CFG epilogue at all: fall back to the legacy adapter table so a body that the

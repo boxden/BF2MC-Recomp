@@ -90,12 +90,93 @@ def insert_labels(cleaned):
     return out
 FLOAT_DECL_RE = re.compile(
     r"^(?:float xmm\d+ = 0\.0f;"
+    r"|float v_[0-9A-Fa-f]+ = 0;"
     r"|union \{ uint32_t u; float f; \} v_[0-9A-Fa-f]+ = \{\};)$")
 FLOAT_SAFE_RE = re.compile(
     r"^(?:xmm\d+ = 0\.0f;"
+    r"|xmm\d+ = arg\d+;"
+    r"|xmm\d+ = guest::ref<float>\([^;]+\);"
     r"|guest::ref<float>\([^;]+\) = xmm\d+;"
+    r"|v_[0-9A-Fa-f]+ = xmm\d+;"
+    r"|xmm\d+ = v_[0-9A-Fa-f]+;"
     r"|v_[0-9A-Fa-f]+\.f = xmm\d+;"
-    r"|[A-Za-z_][A-Za-z0-9_]* = v_[0-9A-Fa-f]+\.u;)$")
+    r"|xmm\d+ = v_[0-9A-Fa-f]+\.f;"
+    r"|[A-Za-z_][A-Za-z0-9_]* = v_[0-9A-Fa-f]+\.u;"
+    r"|v_[0-9A-Fa-f]+\.u = arg\d+;)$")
+# Scalar SSE arithmetic and compares that draftbody already emits from the listing
+# (EV-XXXX float closure): a value is an XMM lane, a float frame slot, or a
+# `guest::ref<float>` read. Anything else is still refused as unsupported float state.
+_FLOAT_EXPR = (r"(?:xmm\d+|v_[0-9A-Fa-f]+(?:\.[fF])?|"
+               r"guest::ref<float>\([^;]+\))")
+_FLOAT_OP = r"(?:>=|<=|==|!=|>|<)"
+FLOAT_COPY_RE = re.compile(r"^xmm\d+ = xmm\d+;$")
+FLOAT_OP_RE = re.compile(
+    rf"^xmm\d+ = {_FLOAT_EXPR} [+*/-] {_FLOAT_EXPR};$")
+FLOAT_CMP_RE = re.compile(
+    rf"^if \((?:\(|!\(){_FLOAT_EXPR} {_FLOAT_OP} {_FLOAT_EXPR}\)\) goto L_[0-9A-F]+;$")
+FLOAT_CAST_RE = re.compile(
+    r"^xmm\d+ = static_cast<float>\(static_cast<int32_t>\("
+    r"(?:[A-Za-z_][A-Za-z0-9_]*|guest::ref<uint32_t>\([^;]+\))\)\);$")
+def float_line_safe(code):
+    return bool(FLOAT_DECL_RE.match(code) or FLOAT_SAFE_RE.match(code)
+                or FLOAT_COPY_RE.match(code) or FLOAT_OP_RE.match(code)
+                or FLOAT_CMP_RE.match(code) or FLOAT_CAST_RE.match(code))
+def float_arg_unions(cleaned):
+    """Spell stack argument words used as floats as union bit copies: the stack word
+    is bits, never an integer to convert to float numerically. Covers moves both ways
+    and arguments read as arithmetic or compare operands. Returns new lines with the
+    unions declared up front."""
+    unions = {}
+    out = []
+    for line in cleaned:
+        m = re.match(r"^(xmm\d+) = (arg\d+);(\s*(?://.*)?)$", line.strip())
+        if m:
+            xmm, arg, tail = m.group(1), m.group(2), m.group(3)
+            if xmm not in unions:
+                unions[xmm] = f"v_{0x100 + len(unions):X}"
+            v = unions[xmm]
+            out.append(f"{v}.u = {arg};{tail}")
+            out.append(f"{xmm} = {v}.f;")
+            continue
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*) = (xmm\d+);(\s*(?://.*)?)$",
+                     line.strip())
+        if m and not m.group(1).startswith(("xmm", "v_")):
+            dest, xmm, tail = m.group(1), m.group(2), m.group(3)
+            if xmm not in unions:
+                unions[xmm] = f"v_{0x100 + len(unions):X}"
+            v = unions[xmm]
+            out.append(f"{v}.f = {xmm};{tail}")
+            out.append(f"{dest} = {v}.u;")
+            continue
+        m = re.match(rf"^(.+?) (arg\d+)(\)\) goto L_[0-9A-F]+;)(\s*(?://.*)?)$",
+                     line.strip())
+        if m and m.group(1).startswith(("if ((xmm", "if (!(xmm")) and \
+                re.search(r"xmm\d+ (?:>=|<=|==|!=|>|<)$", m.group(1)):
+            head, arg, rest, tail = m.groups()
+            key = ("arg", arg)
+            if key not in unions:
+                unions[key] = f"v_{0x100 + len(unions):X}"
+            v = unions[key]
+            out.append(f"{v}.u = {arg};")
+            out.append(f"{head} {v}.f{rest}{tail}")
+            continue
+        m = re.match(rf"^(xmm\d+ = xmm\d+ [+*/-] )(arg\d+)(;\s*(?://.*)?)$",
+                     line.strip())
+        if m:
+            head, arg, tail = m.groups()
+            key = ("arg", arg)
+            if key not in unions:
+                unions[key] = f"v_{0x100 + len(unions):X}"
+            v = unions[key]
+            out.append(f"{v}.u = {arg};")
+            out.append(f"{head}{v}.f{tail}")
+            continue
+        out.append(line)
+    if unions:
+        decls = [f"union {{ uint32_t u; float f; }} {v} = {{}};"
+                 for v in unions.values()]
+        out = decls + out
+    return out
 def body_lines(member, draft):
     """Body lines (no signature) from a zero-TODO draft, or (None, why)."""
     rendered = D.render_file(draft)
@@ -123,13 +204,14 @@ def body_lines(member, draft):
                for l in cleaned]
     cleaned = [l for l in cleaned if "RCF_Draft_" not in l]
     cleaned = insert_labels(cleaned)
+    cleaned = float_arg_unions(cleaned)
     text = "\n".join(cleaned)
-    if "frame_block" in text or "RCF_Crt_Malloc" in text:
+    if ("frame_block" in text or "RCF_Crt_Malloc" in text) and not member.get("direct_va"):
         return None, "frame block guest malloc"
     for line in cleaned:
         code = re.sub(r"\s*//.*$", "", line).strip()
         if "xmm" in code or "float " in code:
-            if not (FLOAT_DECL_RE.match(code) or FLOAT_SAFE_RE.match(code)):
+            if not float_line_safe(code):
                 return None, "unsupported float state"
     written = set()
     for line in cleaned:
@@ -137,6 +219,10 @@ def body_lines(member, draft):
         if not code or code.startswith(("uint32_t ", "int32_t ", "uint16_t ",
                                        "int16_t ", "uint8_t ", "int8_t ",
                                        "float ", "double ", "union ", "struct ")):
+            # draftbody initializes every frame slot it declares (`v_4 = 0;`), so a
+            # declared-with-initializer local is defined before any later use.
+            for name in re.findall(r"\b(v_[0-9A-Fa-f]+)\s*=(?!=)", code):
+                written.add(name)
             continue
         m = re.match(r"^(v_[0-9A-Fa-f]+)(?:\.[A-Za-z]+)?\s*=(?!=)", code)
         if m:
@@ -268,7 +354,9 @@ def refusal(member, known):
             _has_step = any(s in _joined for s in ("add esi,", "add edi,", "sub esi,", "sub edi,"))
             _has_cmp_reg = bool(re.search(r"cmp (esi|edi), (ebx|esi|edi|edx|ecx|eax)\b", _joined))
             _has_back = any(re.search(r"\b(jne|je|jnz|jz|jb|jae|jbe|ja|jl|jge|jle|jg)\s+0x[0-9a-f]+", t) for t in _txts)
-            if _has_step and _has_cmp_reg and _has_back and "call" in _joined:
+            if _has_step and _has_cmp_reg and _has_back and "call" in _joined \
+                    and not (member.get("arg_loop_start") is not None
+                             and member.get("arg_loop_step")):
                 return "pointer stepped in call loop"
         except Exception:
             pass
@@ -290,7 +378,9 @@ def refusal(member, known):
                         and _ix.operands and _ix.operands[0].type == op_imm:
                     _tgt = _ix.operands[0].imm & 0xFFFFFFFF
                     if _tgt < _ix.address and any(
-                            _tgt <= _c <= _ix.address for _c in _calls):
+                            _tgt <= _c <= _ix.address for _c in _calls) \
+                            and not (member.get("arg_loop_start") is not None
+                                     and member.get("arg_loop_step")):
                         return "call inside conditional loop (stand args may not terminate)"
         except Exception:
             pass
@@ -320,7 +410,12 @@ def refusal(member, known):
                     raw = bytes(A.guest_image().read_va(cur, span))
                 except Exception:
                     continue
-                for insn in md.disasm(raw, cur):
+                try:
+                    _cur_insns = list(md.disasm(raw, cur))
+                except Exception:
+                    continue
+                _cur_nonzero_divs = A.effect_nonzero_divisors(_cur_insns, cur, span)
+                for insn in _cur_insns:
                     if cur != va:
                         # A callee that stores to an absolute address the stand
                         # does not plant (0x003144e4 -> 0x00313728 writes
@@ -346,7 +441,7 @@ def refusal(member, known):
                             return f"callee is CRT/heap {cname} at {cur:#010x}"
                     if "fs:" in insn.op_str or "gs:" in insn.op_str:
                         return f"callee reads thread state at {cur:#010x}"
-                    if insn.mnemonic in ("div", "idiv"):
+                    if insn.mnemonic in ("div", "idiv") and insn.address not in _cur_nonzero_divs:
                         return f"callee divides at {cur:#010x}"
                     if insn.mnemonic in ("int", "into", "sysenter", "syscall"):
                         return f"callee traps at {cur:#010x}"
@@ -404,7 +499,7 @@ def draft_text(va, member):
         return None, "no draft"
     if draft.todos:
         return None, f"draft TODO {len(draft.todos)}"
-    if draft.frame_va:
+    if draft.frame_va and not member.get("direct_va"):
         return None, "frame va"
     indirect = False
     for line in draft.listing:
@@ -433,8 +528,11 @@ def draft_text(va, member):
     # written first (0x0027aea0 forwards the caller's ECX into a thiscall).
     # Neither is a local, so both must be refused before scaffolding.
     proto = A.effect_proto(member["call"], member["name"])
-    for token in ("arg1", "arg2", "arg3"):
-        if re.search(rf"\b{token}\b", text) and f"{token})" not in proto and f"{token}," not in proto and not proto.rstrip(";").endswith(token):
+    for token in sorted(set(re.findall(r"\barg_[a-z]+\b", text))):
+        if token == "arg_block":
+            continue  # draft-local argument copy, not a parameter name
+        declared = re.search(rf"\b{token}\s*[,)]", proto) is not None
+        if not declared:
             return None, f"undeclared {token}"
     direct_va = member.get("direct_va")
     direct_specs = member.get("direct_targets") or (

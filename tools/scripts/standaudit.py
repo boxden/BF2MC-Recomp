@@ -22,10 +22,11 @@ Growth is fine -- that is the whole point of a wave. Only losing coverage fails.
 
 The stand is split over several translation units (`standsplit.py`): the core `diff.cpp`,
 `diff_stand_N.cpp` for the comparators, `diff_stand.h` for the shared types, helper
-templates, family tables and prototypes, and `diff_patch.cpp` for `VerifyPatchLayer`. The
-audit therefore reads the whole stand as one text again -- definitions from the `*.cpp`
-files, prototypes excluded by requiring a `{` body -- so the split changes nothing it
-measures. A file that does not exist at the baseline revision counts as entirely added.
+templates, family tables and prototypes, `effect_table.cpp` for the Effect member table
+(EV-8228) and `diff_patch.cpp` for `VerifyPatchLayer`. The audit therefore reads the whole
+stand as one text again -- definitions from the `*.cpp` files, prototypes excluded by
+requiring a `{` body -- so the split changes nothing it measures. A file that does not exist
+at the baseline revision counts as entirely added.
 
     python tools/scripts/standaudit.py                 # against HEAD
     python tools/scripts/standaudit.py --baseline 8408d77
@@ -47,7 +48,15 @@ STAND_DIR = Path("src/recomp/diff")
 # rather than a fixed list, so a run with another shard count is audited without an edit.
 def stand_files(root: Path = STAND_DIR) -> list[Path]:
     header = root / "diff_stand.h"
-    return sorted(root.glob("diff*.cpp")) + ([header] if header.exists() else [])
+    # EV-8228: `effect_table.cpp` is the hand-added assembler; the Effect family rows live in
+    # eight static chunk TUs `effect_table_0..7.cpp`, where each array is a function-local
+    # static declared inside its `EffectFamilyRows_N` accessor (EV-8228); FAMILY_DECL accepts
+    # the indentation and `static` so the merged family still counts every row. Include all of
+    # them so a dropped row is still refused, and so the audit does not depend on the chunk count.
+    tables = sorted(root.glob("effect_table*.cpp"))
+    return (sorted(root.glob("diff*.cpp"))
+            + tables
+            + ([header] if header.exists() else []))
 
 
 def read_stand(root: Path = STAND_DIR) -> str:
@@ -56,13 +65,16 @@ def read_stand(root: Path = STAND_DIR) -> str:
 
 WRAPPER = re.compile(r"^Totals\s+(Compare\w+)\s*\(", re.M)
 FAMILY_FN = re.compile(r"^(?:(?:static|inline)\s+)*(?:void|Totals)\s+(VerifyCompare\w+)\s*\(", re.M)
-FAMILY_DECL = re.compile(r"^(?:(?:static|inline)\s+)+const\s+"
+FAMILY_DECL = re.compile(r"^[ \t]*(?:(?:static|inline|extern)\s+)*const\s+"
                         r"(?:std::vector\s*<\s*)?\w*Member(?:\s*>\s*)?\s+"
-                        r"(kCompare\w+Family)(?:\[\])?\s*=\s*", re.M)
+                        r"(kCompare\w+Family(?:_\d+)?)(?:\[\])?\s*=\s*", re.M)
 ROTALS_DECL = re.compile(r"^(?:(?:static|inline)\s+)+Totals\s+(kCompare\w+Totals)\[(\w+)\]", re.M)
 COUNT_DECL = re.compile(r"^(?:(?:static|inline)\s+)*constexpr\s+size_t\s+(kCompare\w+Count)\s*=\s*"
                         r"sizeof\((\w+)\)\s*/\s*sizeof\(\2\[0\]\)", re.M)
-ROW = re.compile(r"^\s*\{\s*(0x[0-9A-Fa-f]{8})u\s*,", re.M)
+# A member row starts with its VA and a second field that is not a plain hex constant: this
+# stops an Effect row's inner window initializer (`     {0x00000000u, 0x00000000u, ...}`) from
+# being counted as a row of its own (it doubled the Effect family and hid real counts).
+ROW = re.compile(r"^[ \t]*\{[ \t]*(0x[0-9A-Fa-f]{8})u[ \t]*,(?![ \t]*0x)", re.M)
 INLINE_ROW = re.compile(r"[ \t]*\{\s*(0x[0-9A-Fa-f]{8})u\s*,")
 CASE = re.compile(r"\+\+totals\.cases")
 # A comparator built on the shared contract helper counts its case inside `diff_internal.h`,
@@ -168,6 +180,17 @@ def parse(text: str) -> dict:
         if first is not None:
             rows.insert(0, first.group(1).upper())
         families[m.group(1)] = rows
+    # EV-8228: the eight chunk arrays are one logical family. Merge them into
+    # `kCompareEffectFamily` in chunk order so the row audit compares the same table the
+    # runtime assembler builds, and a dropped row in any chunk is still refused.
+    chunked = sorted((name for name in families
+                      if re.fullmatch(r"kCompareEffectFamily_\d+", name)),
+                     key=lambda name: int(name.rsplit("_", 1)[1]))
+    if chunked:
+        merged: list[str] = []
+        for name in chunked:
+            merged.extend(families.pop(name))
+        families.setdefault("kCompareEffectFamily", []).extend(merged)
     case_counts = {}
     for name, at in wrappers.items():
         case_counts[name] = (len(CASE.findall(body(text, at)))
@@ -204,6 +227,10 @@ def baseline_text(rev: str) -> str | None:
                     if Path(name).suffix == ".cpp" and Path(name).name.startswith("diff"))
     if STAND_DIR.joinpath("diff_stand.h").as_posix() in names:
         wanted.append(STAND_DIR.joinpath("diff_stand.h").as_posix())
+    # EV-8228: the Effect table's own TU and its chunk TUs, once a baseline contains them.
+    for name in sorted(names):
+        if Path(name).name.startswith("effect_table") and name.endswith(".cpp"):
+            wanted.append(name)
     if not wanted:
         return None
     parts = []

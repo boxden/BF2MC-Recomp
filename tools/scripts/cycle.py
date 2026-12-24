@@ -1385,7 +1385,11 @@ def cmd_scaffold(args) -> int:
               file=sys.stderr)
         return 2
     ns_dir = ns if ns == "mathx" else ns  # the namespace in sources is rc::<ns>
-    header = FUNC_DIR / NS_HEADER[ns]
+    # EV-8228: Effect declarations grow once per wave; keep them out of the precompiled obj.h.
+    header_name = NS_HEADER[ns]
+    if ns == "obj" and args.name.startswith("RCF_Obj_Effect"):
+        header_name = "obj_effects.h"
+    header = FUNC_DIR / header_name
     va = int(args.addr, 0)
     ev = args.ev
 
@@ -1409,10 +1413,13 @@ def cmd_scaffold(args) -> int:
     # The generated skeleton embeds the bytes with its own namespace/header include;
     # align the include with the header this namespace owns.
     text = cpp.read_text(encoding="utf-8")
-    decl = f"#include \"recomp/functions/{NS_HEADER[ns]}\""
+    decl = f'#include "recomp/functions/{header_name}"'
     if decl not in text:
-        text = text.replace("#include \"recomp/recomp.h\"",
-                            f"{decl}\n\n#include \"recomp/recomp.h\"", 1)
+        if ns == "obj" and header_name == "obj_effects.h" and '#include "recomp/functions/obj.h"' in text:
+            text = text.replace('#include "recomp/functions/obj.h"', decl, 1)
+        else:
+            text = text.replace("#include \"recomp/recomp.h\"",
+                                f"{decl}\n\n#include \"recomp/recomp.h\"", 1)
         retrying_write(cpp, text)
 
     # 1b. kInfo, when the epilogue has already been read. Its Abi cannot be guessed from

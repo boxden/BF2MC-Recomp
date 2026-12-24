@@ -179,7 +179,19 @@ Breaking these rules is a defect, even when the code "works".
   `static` to `inline`, so `gen_simple.py` died at row placement; `accel.py effect_table_path()`
   now resolves the table's home (`diff.cpp` or `diff_stand.h`) and the anchor is the
   storage-class-free text, for `append_effect_rows`, `_bisect_row`, `verify_effect_rows` and
-  `gen_simple.py`'s rollback alike (EV-5335).
+  `gen_simple.py`'s rollback alike (EV-5335). EV-8228 moved the rows again, out of the 488 KB
+  `diff_stand.h` and into eight `/Od /Ob0` chunk TUs `src/recomp/diff/effect_table_0..7.cpp`
+  (2 901 rows) assembled once by `effect_table.cpp`; `accel.py effect_table_parts()` returns the
+  chunks, a wave appends to the smallest one, and `standaudit.py` merges `kCompareEffectFamily_N`
+  back into one family. Each chunk's array is a **function-local** `static const EffectMember[]`
+  inside its `EffectFamilyRows_N(std::size_t*)` accessor, never a namespace-scope array: the rows
+  hold `reinterpret_cast<uintptr_t>(&rc::obj::RCF_...)`, which is not a constant expression, so a
+  namespace-scope array is dynamically initialised in an order the linker chooses and an eager
+  assembler can copy zeroed rows (`FIXTURE (null): duplicate argument slot 0`). The Effect
+  declarations live in the non-PCH `src/recomp/functions/obj_effects.h`, not `obj.h`; that plus
+  the chunk split cut the clean build from 20-23 min to 152.5 s and an incremental wave build to
+  ~20-35 s (`source_code/06_recomp/build-cost.md` EV-8228). `draft_hazard.py` is the static
+  hazard filter `draftwave.py::scan_one` runs on a draft before it is admitted.
 - Any binary/resource parser must be built on a specification confirmed by bytes.
 - `velocity.py --window N` reports the measured translation rate from git history (each
   body is one `.cpp` under `src/recomp/functions/`) and projects the remaining work; the
