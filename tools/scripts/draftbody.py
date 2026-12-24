@@ -1245,11 +1245,20 @@ def push_capture(insns, md):
                     target = ops[0].imm & 0xFFFFFFFF \
                         if ops and ops[0].type == OP_IMM else None
                     written = None
+                    leaves = False
                     if target is not None:
                         tm = classify_abi(A.guest_abi(target))
                         if tm is not None and tm["kind"] != "unsupported":
                             written = abi_need(tm)
-                    if written is None or depth > written:
+                            # A cdecl callee pops nothing, so every pending word stays on
+                            # the stack after it returns and a later call (or pop) can read
+                            # the word again. Its volatile register is clobbered by this
+                            # very call, so the word has to be bound at the push even when
+                            # this call itself consumes it as an argument (`0x00150ac0`:
+                            # `push edx; call vsprintf; push eax; call fmt` reused the
+                            # stale stack word as the second call's argument).
+                            leaves = tm["kind"] == "cdecl" and (tm.get("pops") or 0) == 0
+                    if written is None or depth > written or leaves:
                         addrs.add(insn.address)
                         break
                 continue

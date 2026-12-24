@@ -103,7 +103,7 @@ def join_ptr(a, b):
         return a
     if a is None and b is None:
         return None
-    if a and b and a[0] == b[0] and a[0] in ("frame", "arg"):
+    if a and b and a[0] == b[0] and a[0] in ("frame", "arg", "tag"):
         return (a[0], None)
     return ("mixed", None)
 
@@ -597,10 +597,14 @@ class Analyzer:
         return x
 
     def ptr_arith(self, op, a, b, w):
-        if op == "-" and a.ptr is not None and b.ptr is None:
+        if op in ("+", "-") and a.ptr is not None and b.ptr is None:
             if b.det == maskw(b.width) and b.valk == maskw(b.width):
-                if a.ptr[0] in ("frame", "arg") and isinstance(a.ptr[1], int):
-                    return Val(32, 0, 0, 0, (a.ptr[0], a.ptr[1] - self._signed(b)), False)
+                delta = self._signed(b) if op == "+" else -self._signed(b)
+                if a.ptr[0] in ("frame", "arg", "tag") and isinstance(a.ptr[1], int):
+                    return Val(32, 0, 0, 0, (a.ptr[0], a.ptr[1] + delta), False)
+            if a.ptr[0] == "tag":
+                return Val(32, 0, 0, 0, ("tag", None), False)
+        if op == "-" and a.ptr is not None and b.ptr is None:
             return Val(32, 0, 0, 0, (a.ptr[0], None), False)
         if op == "+":
             if a.ptr is not None and b.ptr is None:
@@ -610,14 +614,34 @@ class Analyzer:
             else:
                 return Val(32, 0, 0, 0, ("mixed", None), False)
             if offv.det == maskw(offv.width) and offv.valk == maskw(offv.width):
-                if ptr[0] in ("frame", "arg") and isinstance(ptr[1], int):
+                if ptr[0] in ("frame", "arg", "tag") and isinstance(ptr[1], int):
                     return Val(32, 0, 0, 0, (ptr[0], ptr[1] + self._signed(offv)), False)
                 return Val(32, 0, 0, 0, (ptr[0], None), False)
+            if ptr[0] == "tag":
+                return Val(32, 0, 0, 0, ("tag", None), False)
             return Val(32, 0, 0, 0, (ptr[0], None), False)
         return Val(32, 0, 0, 0, ("mixed", None), False)
 
+    @staticmethod
+    def _strip_tag(v):
+        if v.ptr is not None and v.ptr[0] == "tag":
+            return Val(v.width, v.det, v.valk, v.val, None, v.signed)
+        return v
+
+    @staticmethod
+    def is_tag_addr(v):
+        if v.ptr is not None:
+            return v.ptr[0] == "tag"
+        if v.width < 32:
+            return False
+        if (v.det & 0xFFFFFFFF) != 0xFFFFFFFF or (v.valk & 0xFFFFFFFF) != 0xFFFFFFFF:
+            return False
+        return (v.val & 0xFFFF0000) == 0x5A5A0000
+
     def bitwise(self, op, a, b, w):
         m = maskw(w)
+        a = self._strip_tag(a)
+        b = self._strip_tag(b)
         if a.ptr is not None or b.ptr is not None:
             if op == "&":
                 other = b if a.ptr is not None else a
@@ -719,6 +743,7 @@ class Analyzer:
     def neg(self, v):
         w = v.width
         m = maskw(w)
+        v = self._strip_tag(v)
         if v.det == m and v.valk == m:
             return Val(w, m, m, (-v.val) & m, None, v.signed)
         if v.det == m:
@@ -727,6 +752,8 @@ class Analyzer:
 
     def mul(self, a, b, w):
         m = maskw(w)
+        a = self._strip_tag(a)
+        b = self._strip_tag(b)
         if a.ptr or b.ptr:
             return Val(w, 0, 0, 0, ("mixed", None), False)
         if a.det == m and b.det == m:
@@ -737,6 +764,8 @@ class Analyzer:
 
     def divmod(self, op, a, b, w):
         m = maskw(w)
+        a = self._strip_tag(a)
+        b = self._strip_tag(b)
         if a.ptr or b.ptr:
             return Val(w, 0, 0, 0, ("mixed", None), False)
         if a.det == m and b.det == m and (b.valk != m or (b.val & m) != 0):
@@ -759,6 +788,8 @@ class Analyzer:
 
     def shift(self, op, a, b, w):
         m = maskw(w)
+        a = self._strip_tag(a)
+        b = self._strip_tag(b)
         if a.ptr or b.ptr:
             return Val(w, 0, 0, 0, ("mixed", None), False)
         if not (b.det == m):
@@ -791,6 +822,8 @@ class Analyzer:
 
     def compare(self, op, a, b, w):
         m = maskw(w)
+        a = self._strip_tag(a)
+        b = self._strip_tag(b)
         if a.ptr or b.ptr:
             if op in ("==", "!=") and a.ptr is not None and a.ptr == b.ptr:
                 return Val(32, maskw(32), maskw(32), 1 if op == "==" else 0, None, False)
@@ -833,6 +866,9 @@ class Analyzer:
 
     def load_ref(self, addr, typ, st, idx):
         size = TYPE_SIZE.get(typ.strip(), 4)
+        if self.is_tag_addr(addr):
+            self.hazard(idx, "draft dereferences the host tag the stub wrote into a caller argument")
+            return clean(size * 8, 0, 0)
         if addr.ptr is not None:
             kind, off = addr.ptr if len(addr.ptr) == 2 else (addr.ptr[0], None)
             if kind in ("frame", "arg") and isinstance(off, int) and off >= 0:
@@ -843,11 +879,15 @@ class Analyzer:
                     if st.frame_size is not None and off + size > st.frame_size:
                         self.hazard(idx, "draft reads beyond the frame allocation")
                         return clean(size * 8, 0, 0)
-                    return read_bits(st.f_det, st.f_valk, st.f_val, off, size)
-                if st.arg_size is not None and off + size > st.arg_size:
-                    self.hazard(idx, "draft reads beyond the argument block")
-                    return clean(size * 8, 0, 0)
-                return read_bits(st.a_det, st.a_valk, st.a_val, off, size)
+                    v = read_bits(st.f_det, st.f_valk, st.f_val, off, size)
+                else:
+                    if st.arg_size is not None and off + size > st.arg_size:
+                        self.hazard(idx, "draft reads beyond the argument block")
+                        return clean(size * 8, 0, 0)
+                    v = read_bits(st.a_det, st.a_valk, st.a_val, off, size)
+                if self.is_tag_addr(v):
+                    v.ptr = ("tag", v.val & 0xFFFF)
+                return v
             if kind in ("frame", "arg"):
                 self.hazard(idx, "draft loads through a dynamic %s address" % kind)
             else:
@@ -860,7 +900,10 @@ class Analyzer:
 
     def store_ref(self, addr, rhs, size, st, idx):
         szmask = maskw(size * 8)
-        if rhs.ptr is not None:
+        if self.is_tag_addr(addr):
+            self.hazard(idx, "draft stores through the host tag the stub wrote into a caller argument")
+            return
+        if rhs.ptr is not None and rhs.ptr[0] != "tag":
             # EV-8203: even a private frame/arg slot is an escape -- the slot is passed to a
             # callee (0x0012ba10 stores arg_block_va+0x10 into frame+8 and hands it to
             # Fn_0012AE10) and the callee's write through it is invisible to this analysis.
@@ -966,13 +1009,19 @@ class Analyzer:
                                 tag = (0x5A5A0000 | k) & 0xFFFFFFFF
                                 write_bits(st, "f", off, 4, 0xFFFFFFFF, 0xFFFFFFFF, tag)
                         else:
-                            self.hazard(idx, "draft passes the address of the caller argument block "
-                                             "to a host-tagged argument: the tag overwrites the slot "
-                                             "the body reads back")
+                            if st.arg_size is None:
+                                self.hazard(idx, "draft passes an argument block of unknown size to a host-tagged argument")
+                            elif off + 4 > st.arg_size:
+                                self.hazard(idx, "draft passes the argument block beyond the allocation to a call")
+                            else:
+                                tag = (0x5A5A0000 | k) & 0xFFFFFFFF
+                                write_bits(st, "a", off, 4, 0xFFFFFFFF, 0xFFFFFFFF, tag)
                     elif kindp in ("frame", "arg"):
                         self.hazard(idx, "draft passes a dynamic %s address to a host-tagged argument" % kindp)
                     else:
                         self.hazard(idx, "draft passes a mixed address to a host-tagged argument")
+                elif self.is_tag_addr(v):
+                    self.hazard(idx, "draft passes the host tag as the address of a host-tagged argument")
                 elif (v.det & 0xFFFFFFFF) != 0xFFFFFFFF:
                     self.hazard(idx, "draft passes an uninitialised value to a host-tagged argument")
             else:
@@ -1376,10 +1425,79 @@ def control_flow_cycle(lines):
     return done < reachable
 
 
+_LOOP_MAX_UNROLL = 64
+
+
+def unroll_bounded_loops(lines, limit=_LOOP_MAX_UNROLL):
+    """Expand a counted `while (x != 0u)` whose counter is set to a small constant.
+
+    draftbody renders `rep movsd/stosd` as a decrement-to-zero loop.  A zero fixture
+    cannot bound a loop whose counter comes from memory or an argument, but a loop
+    whose counter is assigned a literal right above it runs that many iterations on
+    every side, so the draft can be unrolled and analysed as straight-line code.
+    Returns (new_lines, unrolled_count); any loop that is not proven bounded is left
+    in place for control_flow_cycle() to refuse.
+    """
+    out = []
+    unrolled = 0
+    i = 0
+    n = len(lines)
+    while i < n:
+        raw = lines[i]
+        clean = raw.split("//")[0].strip()
+        m = re.match(r"^while\s*\(([^)]*)\)\s*\{$", clean)
+        if not m:
+            out.append(raw)
+            i += 1
+            continue
+        cond = m.group(1).strip()
+        cm = re.match(r"^([A-Za-z_]\w*)\s*!=\s*0u$", cond)
+        if not cm:
+            out.append(raw)
+            i += 1
+            continue
+        var = cm.group(1)
+        prev = []
+        j = i + 1
+        closed = False
+        while j < n:
+            cj = lines[j].split("//")[0].strip()
+            if cj.startswith("}"):
+                closed = True
+                break
+            if "{" in cj or "while" in cj or "for" in cj or "goto" in cj:
+                break
+            prev.append(cj)
+            j += 1
+        if not closed:
+            out.append(raw)
+            i += 1
+            continue
+        before = "\n".join(x.split("//")[0] for x in lines[:i])
+        inits = list(re.finditer(
+            r"\b%s\s*=\s*(0x[0-9A-Fa-f]+|\d+)u\s*;" % re.escape(var), before))
+        body = "\n".join(prev)
+        steps = list(re.finditer(
+            r"\b%s\s*=\s*%s\s*-\s*1u\s*;" % (re.escape(var), re.escape(var)), body))
+        writes = list(re.finditer(r"\b%s\s*=" % re.escape(var), body))
+        if inits and len(steps) == 1 and len(writes) == 1 and writes[0].start() == steps[0].start():
+            count = int(inits[-1].group(1), 0)
+            if 1 <= count <= limit:
+                for _ in range(count):
+                    out.extend(prev)
+                unrolled += 1
+                i = j + 1
+                continue
+        out.append(raw)
+        i += 1
+    return out, unrolled
+
+
 def effect_draft_hazard(lines, member):
-    why = Analyzer(member or {}).analyze(lines or [])
+    expanded, _count = unroll_bounded_loops(lines or [])
+    why = Analyzer(member or {}).analyze(expanded)
     if why:
         return why
-    if control_flow_cycle(lines or []):
+    if control_flow_cycle(expanded):
         return "draft contains a loop; the zero fixture does not bound it"
     return None

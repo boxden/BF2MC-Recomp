@@ -1611,6 +1611,8 @@ class Stand:
         return True
 
     def original_of(self, path):
+        if self.header is not None and Path(path) == self.header[0]:
+            return self.header_original
         return self.originals[self.paths.index(Path(path))]
 
     def changed(self):
@@ -2304,7 +2306,7 @@ PROBE_LOOP = re.compile(
 
 MEMBER_TABLE = re.compile(
     r"(?:static|inline) const (?:std::vector<)?(\w+)Member>?"
-    r" (k\w+)(?:\[\])? = \{(.*?)\n\};", re.S)
+    r" (k\w+)(?:\[\])? = \{(.*?)\n[ \t]*\};", re.S)
 
 
 def family_probe_rows(text):
@@ -2320,9 +2322,11 @@ def family_probe_rows(text):
         # A row opens at four-space indentation and spells the VA first; a continuation line
         # (the window braces of an effect row) is indented one level deeper, and its first
         # number is a window, not a member.
-        body = bodies.get(match.group(1), "")
-        for va in re.finditer(r"(?m)^ {0,4}\{\s*0x([0-9a-fA-F]{8})", body):
-            out.append(int(va.group(1), 16))
+        bodies = [body for name, body in member_tables(text).items()
+                  if name == match.group(1) or name.startswith(match.group(1) + "_")]
+        for body in bodies:
+            for va in re.finditer(r"(?m)^ {0,4}\{\s*0x([0-9a-fA-F]{8})", body):
+                out.append(int(va.group(1), 16))
     return out
 
 

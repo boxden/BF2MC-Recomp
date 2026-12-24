@@ -98,8 +98,10 @@ def volatile_after_call_refusal(lines):
                 if lhs is not None and lhs in names:
                     lhs_reg = reg
             for reg in ("ecx", "edx"):
-                if written[reg] or reg == lhs_reg:
-                    if reg == lhs_reg and uses(match.group(2), reg):
+                if written[reg]:
+                    continue
+                if reg == lhs_reg:
+                    if uses(match.group(2), reg):
                         return f"draft reads {reg} after a call before writing it"
                     continue
                 probe = match.group(2) if (match and lhs_reg is None) else text
