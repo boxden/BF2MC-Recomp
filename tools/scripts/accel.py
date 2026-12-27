@@ -3978,6 +3978,10 @@ def cmd_preflight(args):
 
     abi, abi_explained, abi_unresolved, abi_checked = [], 0, [], 0
     for va, info in sorted(known.items()):
+        # `guest_signature` fetches a missing listing through Kuna (~20 s each); preflight is
+        # static and must stay read-only, so it checks only bodies whose listing is already here.
+        if not cycle.listing_ready(va):
+            continue
         signature = cycle.guest_signature(va)
         if signature is None:
             continue

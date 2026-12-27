@@ -83,6 +83,11 @@ Breaking these rules is a defect, even when the code "works".
   spawned by that build are reaped; `gate` caps verification tasks with `BFMC_GATE_JOBS`
   (default 6); `recomp.py diff` kills the stand tree on `BFMC_DIFF_TIMEOUT`; `workers.py`
   terminates its pool on any failure. `perf-baseline.md` §24 has the measurements.
+  `health.py --hygiene [--reap] [--json]` is the session-leftover audit (stale `git fsmonitor`
+  daemons, `vctip.exe`, orphaned/inline Python, >= 100 k-handle processes, `tgrep-shared` cache);
+  `--reap` stops only proven-safe classes and re-scans. Run it after a long agent session when
+  Windows feels sluggish; the plain mode (runtime process + timer resolution) is unchanged. Long
+  scans/probes must be bounded and must not outlive their parent shell.
 - `tools/scripts/accel.py` closes the two slow gaps around that loop and never replaces it:
   `brief <VA>` writes the pre-translation dossier (the scaffold command, the ABI precedent
   and its adapter, the namespace inventory, listing, digest, operands, call sites,
@@ -426,4 +431,99 @@ agent therefore commits its own work, under four rules.
 - **Never `push`, never `reset`, never `stash`, never rewrite history,** and never touch a file
   outside your lane. If `git status` grows a file you need but did not write, that is a collision:
   stop and report instead of committing it.
+
+## 8. SpannerCG — navigation, never evidence
+
+SpannerCG is a local code graph (`@google-cloud/spannercg` 0.1.19, SQLite
+`.spannercg/spannercg.db`, indexes all 8,511 tracked source files of this repository) exposed
+directly to the agent as the MCP tool `spannercg-spannercg_explore`. It answers "where is this
+symbol, who calls it, what does it call, what breaks if it changes" in seconds; it does not
+execute the original and cannot prove a translation correct.
+
+### 8.1 Before changing or reviewing a function
+
+- **Investigate the function through SpannerCG first.** Call `spannercg-spannercg_explore` with
+  the symbol name and a file hint (for example `VerifyPatchLayer diff_patch.cpp`). Very long
+  identifiers are matched fuzzily without the hint, and the "Blast radius" section can contain
+  fuzzy neighbours — verify each hit against its file and line.
+- **Check callers and callees.** For an exact list use the CLI or SQLite rather than the fuzzy
+  MCP response: `node <pkg>/dist/bin/codegraph.js callers <symbol>` (add `-p <repo>` from another
+  directory), `callees`, `impact`, `affected`, or read `edges` joined to `nodes` in
+  `.spannercg/spannercg.db` (`edges.source`/`edges.target` hold node ids as text). Inspect
+  `edges.metadata` (`resolvedBy`, `confidence`, `refName`) and **verify the call on the recorded
+  source line before trusting it**: confidence < 0.9, `fuzzy` and `instance-method` can be wrong.
+  Measured false edges in `VerifyPatchLayer`: a local `measure` lambda resolved to `audio::Measure`
+  (`fuzzy` 0.5), the local function pointer `call` resolved to Python `call` in
+  `tools/scripts/draftbody.py` (`exact-match` 0.5), the local function pointer `init` resolved to
+  `gfxd3d9::init` (`exact-match` 0.4), and `wavee_stand::Run` resolved to `xps::Translator::Run`
+  (`instance-method` 0.7); the real `wavee_stand::Run` in `diff_internal.h` has no graph node, so
+  absence of an edge or node can be a parser gap. Note both call directions when a signature or
+  calling convention changes.
+- **Use blast radius as a preliminary impact estimate.** `impact`/`affected` gives the transitive
+  set (for example `RCF_Crt_Free` reaches 736 symbols, including `VerifyPatchLayer`); use it to
+  plan the stand probes and the gate scope, not as proof that every listed file is affected.
+- **Read the related sources** the graph returns, and record the relevant file:line for the
+  change. Source bodies above 2 MiB are not stored remotely, so for `diff_patch.cpp` and
+  `diff_stand_0..3.cpp` read the files on disk.
+
+### 8.2 What the graph does not resolve
+
+C++ is parsed with tree-sitter (no compiler-verified SCIP; only `tools/scripts/**/*.py` has a
+SCIP index). Calls made through `guest_thiscallN(0xVA)`, raw guest virtual addresses, function
+pointers (`&func`), vtable slots, callbacks and untranslated `FUN_*` names are **not** edges in
+SpannerCG (~85,600 unresolved references). For every such indirect or virtual call, and whenever
+correctness of the call graph matters, cross-check with Kuna, the Ghidra CSV exports
+(`source_code/02_ghidra/ghidra_raw/calls_sp.csv`, `functions_sp.csv`) and
+`python tools/scripts/callers.py <VA>`. Absence of an edge in SpannerCG proves nothing.
+
+### 8.3 SpannerCG is not evidence of correctness
+
+- SpannerCG output is **never** evidence that a recompiled function matches the original.
+  `EV-XXXX` entries in `source_code/00_index/EVIDENCE.md`, the listing/bytes, the differential
+  stand, `recomp.py diff`, `recomp.py check`, `cycle.py gate`, `standaudit.py` and
+  `progress.py --check` remain mandatory and are not weakened, replaced or skipped by a graph
+  answer. A graph edge only tells an agent where to look.
+- Never edit, split or reformat files of this repository to please SpannerCG. `.spannercg/` is a
+  local run artefact and stays out of git; `spannercg.json` excludes binary/generated trees
+  (`source_code/02_ghidra/**`, `source_code/07_kuna/**`, `game/`, `assets/` and others).
+
+### 8.4 Safe incremental index updates
+
+- **After a batch of source edits, before relying on the graph, run the wrapper:**
+  `python tools/scripts/spannercg_sync.py`. It runs `codegraph.js sync` incrementally (seconds,
+  only changed files) and then the completeness audit. Use `--status-only` for a read-only check
+  and `--json <file>` to keep the report.
+- **Do not run a full re-index after ordinary edits.** `spannercg_sync.py` never calls `index`,
+  `drop-repo` or `--no-scip-guard`. Full re-index (`drop-repo bfmc-recomp --yes`, then
+  `index --scip .spannercg\scip\scip-python.scip --store-source`, ~2 min) is a manual operation
+  only after a project-excludes/package update, a changed extraction version or database damage.
+- **Python edits need SCIP regeneration:** if `tools/scripts/**/*.py` changed, run
+  `python tools/scripts/spannercg_sync.py --regen-scip` (about 40 s) so the Python SCIP index is
+  fresh before syncing. Without the flag the wrapper prints `SCIP: STALE` and lists the newer
+  files but still syncs C++ — this warning is not a failure by itself, so do not describe the
+  Python SCIP edges as current until the index has been regenerated.
+- **A run update overwrites the three npm patches** (large-file limit, skipped-file reporting,
+  sync accounting — see `assets/logs/spannercg/README.md` and its `.patch` files); after
+  `npm update -g` verify them and restore the patched files if needed before syncing.
+- **Never sync through an active lock.** If `.spannercg/spannercg.lock` belongs to a running
+  sync/daemon the wrapper refuses with exit code 2 and `INDEX NOT UPDATED`; wait and retry. `sync`
+  alone would silently return an all-zero "unchanged" result in that state, which is why the
+  wrapper is the only entry point. A failed push to the optional Docker Spanner Omni instance is
+  a non-fatal warning — the local SQLite index is authoritative.
+
+### 8.5 Completeness audit — report an incomplete index explicitly
+
+The wrapper ends by running `python tools/scripts/audit_index.py` (also usable with `--json`).
+Exit code 0 = complete; 1 = `INDEX INCOMPLETE`; 2 = audit/operational failure. The audit checks
+`index_state`, version/extraction match, accounting (`index_files_discovered`/`accounted` versus
+`files`), per-file errors and warnings, `size_exceeded`, `files.node_count = 0`, orphan nodes,
+SCIP presence and SHA-256 freshness of every file on disk.
+
+- If the wrapper exits non-zero, prints `INDEX INCOMPLETE` / `INDEX NOT UPDATED`, or the audit
+  lists zero-node files, `size_exceeded`, errors, stale files or an active lock, **tell the user
+  explicitly that the SpannerCG index is incomplete or not current**, name the affected files and
+  do not use graph results for them as if complete. Fix the cause (retry sync after the lock, run
+  `--regen-scip`, check the npm patches, or full re-index) before relying on the graph.
+- `audit_index.py` is the integrity gate of the index itself; it says nothing about the
+  correctness of the reconstruction.
 

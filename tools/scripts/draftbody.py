@@ -317,6 +317,10 @@ class Draft:
         self.frame_defined: dict[int, int] = {}    # slot -> bytes actually written (partial writes leave stack residue above)
         self.args: dict[int, int] = {}
         self.regs: set[str] = set()
+        # Registers the body itself assigns. `regs` also records reads, so a body that
+        # only reads its incoming ECX looks the same as one that builds a new ECX for a
+        # tail callee; only the latter must reach the callee through the ECX adapter.
+        self.written: set[str] = set()
         self.f32: set[str] = set()                 # XMM lanes held as `float`
         self.flag_float = False                    # the live flags are a float compare
         self.labels: dict[int, str] = {}
@@ -597,6 +601,11 @@ class Drafter:
                                  else index_reg)
                 return f"guest::ref<{typ}>({' + '.join(parts)})"
             if disp < 0:
+                if index_reg:
+                    # `[ebp + reg*scale - n]` is an indexed local array, not one slot: the
+                    # draft has no local array model and a fixed slot would read the wrong
+                    # element (`0x003c124d` picks v2[arg2]). Leave it to a drafter.
+                    return None
                 # The slot is declared with what is stored in it: a `movss [ebp-0x14],xmm0`
                 # writes a float, and calling the slot `uint32_t` made the draft assign the
                 # float to an integer -- a silently wrong line on a body with no TODO
@@ -805,11 +814,13 @@ class Drafter:
             name = self.name(insn, 0)
             if name in d.value_regs():
                 d.regs.add(name)
+                d.written.add(name)
                 d.clobber(name)
                 return f"{name} = {value};"
             if name in SUB8:
                 base, shift = SUB8[name]
                 d.regs.add(base)
+                d.written.add(base)
                 d.clobber(base)
                 mask = "0xFFFF00FFu" if shift else "0xFFFFFF00u"
                 shift_expr = f" << 8" if shift else ""
@@ -817,6 +828,7 @@ class Drafter:
             if name in SUB16:
                 base = SUB16[name]
                 d.regs.add(base)
+                d.written.add(base)
                 d.clobber(base)
                 return f"{base} = ({base} & 0xFFFF0000u) | ({value} & 0xFFFFu);"
             return None
@@ -838,7 +850,14 @@ class Drafter:
                 return None
             return self.freg(d, insn, index)
         if op.type == self.op_mem:
-            return self.mem(d, insn, index, 4, typ="float")
+            value = self.mem(d, insn, index, 4, typ="float")
+            if value is None:
+                return None
+            if value.startswith("guest::ref<float>") or value.endswith(".f"):
+                return value
+            # A stack word is carried as `uint32_t argN`: `movss` moves the raw bits, the
+            # numeric uint32->float conversion would change the bit pattern (and warns).
+            return f"std::bit_cast<float>({value})"
         return None
 
     def fstore(self, d, insn, value):
@@ -851,7 +870,11 @@ class Drafter:
             return f"{self.name(insn, 0)} = {value};"
         if op.type == self.op_mem:
             target = self.mem(d, insn, 0, 4, typ="float", store=True)
-            return f"{target} = {value};" if target else None
+            if not target:
+                return None
+            if target.startswith("guest::ref<float>") or target.endswith(".f"):
+                return f"{target} = {value};"
+            return f"{target} = std::bit_cast<uint32_t>({value});"
         return None
 
 
@@ -1299,6 +1322,89 @@ def push_capture(insns, md):
     return addrs
 
 
+def eax_return_mask(insns, md):
+    """Bits of EAX this body itself writes on every path reaching `ret`.
+
+    A body that only writes AL (`xor al,al`, `mov al,[ecx+2]`, `sete al`) leaves
+    the upper 24 bits as caller residue, and a body that never touches EAX (a
+    void update such as `inc byte [ecx+0x29]`) defines none of its return
+    register: the original's upper bytes are whatever the previous call left
+    behind (EV-0372, EV-9835). A full-width write defines all 32 bits. The mask
+    is the intersection of the per-`ret` defined-bit masks over the CFG;
+    0xFFFFFFFF when the body has no `ret` of its own (a tail jump).
+    """
+    if not insns:
+        return 0
+    by_addr = {i.address: i for i in insns}
+
+    def is_ret(insn):
+        return insn.mnemonic.startswith("ret")
+
+    def succs(insn):
+        m = insn.mnemonic
+        nxt = insn.address + insn.size
+        if is_ret(insn):
+            return ()
+        ops = insn.operands
+        if m.startswith("jmp"):
+            if ops and ops[0].type == 2:
+                t = ops[0].imm & 0xFFFFFFFF
+                return (t,) if t in by_addr else ()
+            return ()
+        out = []
+        if ops and ops[0].type == 2 and (m.startswith("j") or m.startswith("loop")):
+            t = ops[0].imm & 0xFFFFFFFF
+            if t in by_addr:
+                out.append(t)
+        if nxt in by_addr:
+            out.append(nxt)
+        return tuple(out)
+
+    def transfer(insn, mask):
+        m = insn.mnemonic
+        if m in ("cdq", "cwd"):
+            return mask                           # writes EDX only
+        if m == "cwde":
+            return 0xFFFFFFFF
+        if m == "cbw":
+            return (mask & 0xFFFF0000) | 0xFFFF
+        _, writes = insn.regs_access()
+        names = {md.reg_name(r) for r in writes}
+        if "eax" in names:
+            return 0xFFFFFFFF
+        if "ax" in names:
+            return (mask & 0xFFFF0000) | 0xFFFF
+        if "al" in names:
+            return (mask & 0xFFFFFF00) | 0xFF
+        if "ah" in names:
+            return (mask & 0xFFFF00FF) | 0xFF00
+        return mask
+
+    states = {insns[0].address: 0}
+    changed = True
+    while changed:
+        changed = False
+        for insn in insns:
+            cur = states.get(insn.address)
+            if cur is None:
+                continue
+            out = transfer(insn, cur)
+            for nxt in succs(insn):
+                old = states.get(nxt)
+                new = out if old is None else (old & out)
+                if old is None or new != old:
+                    states[nxt] = new
+                    changed = True
+    masks = [states[i.address] for i in insns
+             if is_ret(i) and states.get(i.address) is not None]
+    if not masks:
+        return 0xFFFFFFFF
+    result = 0xFFFFFFFF
+    for m in masks:
+        result &= m
+    return result
+
+
 def draft(va, cap=None):
     cap = cap or A.disassembler()
     if not cap:
@@ -1379,6 +1485,7 @@ def draft(va, cap=None):
         d.arg_block_words = arg_block_plan(insns, md, d)
         d.arg_block = d.arg_block_words > 0
     d.insns = insns
+    d.ret_mask = eax_return_mask(insns, md)
     d.addr_map = {insn.address: insn for insn in insns}
     d.local_pushes = leading_local_pushes(insns)
     # The legacy census ends a body at a call it believes cannot return, so the recorded size can stop
@@ -1927,6 +2034,7 @@ def render(d, dr, insn, adapters):
         else:
             d.line(line, tag)
             d.regs.add(dst_name)
+            d.written.add(dst_name)
             d.narrow(dst_name, tag)
         return
     if mnemonic == "imul" and len(ops) >= 2:
@@ -2053,6 +2161,7 @@ def render(d, dr, insn, adapters):
         inner = f"{subj} < {against}" if not d.flag_narrow else f"{subj} != {against}"
         d.line(f"{reg} = ({inner}) ? 0xFFFFFFFFu : 0u;", tag)
         d.regs.add(reg)
+        d.written.add(reg)
         d.clobber(reg)
         d.narrow(reg, tag)
         return
@@ -2192,6 +2301,11 @@ def branch_out(d, dr, insn, adapters, tag):
         own = A.entry_epilogue(target)
         pops = own[0] if own else (shape[0] if shape else None)
         callee_ecx = answer[1] if answer else (shape[1] if shape else False)
+        # The body may write ECX itself before the jump (`mov ecx, imm; jmp target`):
+        # the register the body built reaches the callee, so the tail call has to pass
+        # it through guest_thiscall even when the callee's own shape did not show a read.
+        if "ecx" in d.written:
+            callee_ecx = True
         if pops is None:
             d.todo(f"branch to {target:#010x} leaves the body: the callee's epilogue does not "
                    f"resolve", tag)
@@ -2222,6 +2336,11 @@ def branch_out(d, dr, insn, adapters, tag):
         args += [f"guest::ref<uint32_t>(arg_block_va + {(i - 1) * 4}u)"
                  if d.arg_block else f"arg{i}" for i in range(1, missing + 1)]
         if callee_ecx:
+            if pops == 0 and args and "ecx" in d.written:
+                d.todo(f"branch to {target:#010x} leaves the body: cdecl target takes "
+                       f"{len(args)} stack word(s) and the body builds ECX; no adapter "
+                       f"passes ECX with caller-popped arguments", tag)
+                return
             if "ecx" not in d.regs:
                 d.ecx_live = True
             d.line(f"return rc::guest_thiscall{pops}({target:#010x}u)(ecx"
@@ -2244,6 +2363,21 @@ def branch_out(d, dr, insn, adapters, tag):
     pops = tm.get("pops")
     callee_ecx = bool(tm.get("ecx"))
     callee_edx = bool(tm.get("edx"))
+    if kind in ("cdecl", "stdcall") and "ecx" in d.written:
+        # The body builds ECX for the tail callee (`mov ecx, <obj>; jmp target`).
+        # When the callee's own shape missed that read, a raw cdecl/stdcall call
+        # would drop ECX; route it through the ECX adapter that matches its pops.
+        if kind == "cdecl" and (tm.get("stack_args") or 0) > 0:
+            d.todo(f"branch to {target:#010x} leaves the body: cdecl target takes "
+                   f"{tm.get('stack_args')} stack word(s) and the body builds ECX; no "
+                   f"adapter passes ECX with caller-popped arguments", tag)
+            return
+        tm = dict(tm)
+        tm["kind"] = f"thiscall{pops}" if pops else "thiscall0"
+        tm["ecx"] = True
+        tm["stack_args"] = pops
+        kind = tm["kind"]
+        callee_ecx = True
     need = abi_need(tm)
     if pops is None:
         d.todo(f"branch to {target:#010x} leaves the body: the callee's epilogue does not "
@@ -2507,6 +2641,7 @@ def string(d, dr, insn, tag):
             d.line(code, tag)
         return
     d.regs.add("ecx")
+    d.written.add("ecx")
     d.line("while (ecx != 0u) {", tag)
     for code in body:
         d.line(f"    {code}", tag)
@@ -2740,11 +2875,24 @@ def after_call_cleanup(d, insn):
 
         succs = []
         if mnemonic == "jmp":
-            if not step.operands or step.operands[0].type != OP_IMM:
+            if not stack:
+                # A tail jump leaves the body with nothing pending on the stack: the path
+                # ends here for the purpose of tracking the call's argument words.
+                if step.operands and step.operands[0].type == OP_IMM:
+                    target = step.operands[0].imm & 0xFFFFFFFF
+                    if target in by_addr:
+                        if not emit(target):
+                            return None
+                    else:
+                        results.add(depth)
+                else:
+                    results.add(depth)
+            elif not step.operands or step.operands[0].type != OP_IMM:
                 return None
-            target = step.operands[0].imm & 0xFFFFFFFF
-            if not emit(target):
-                return None
+            else:
+                target = step.operands[0].imm & 0xFFFFFFFF
+                if not emit(target):
+                    return None
         elif mnemonic.startswith("j") or mnemonic.startswith("loop"):
             if step.operands and step.operands[0].type == OP_IMM:
                 target = step.operands[0].imm & 0xFFFFFFFF
@@ -2762,9 +2910,20 @@ def after_call_cleanup(d, insn):
                 target = ops[0].imm & 0xFFFFFFFF
                 raw_t = A.guest_abi(target)
                 tm = classify_abi(raw_t) if raw_t is not None else None
-                if tm is None or tm.get("kind") == "unsupported":
+                pops = None
+                if tm is not None and tm.get("kind") != "unsupported":
+                    pops = int(tm.get("pops") or 0)
+                elif raw_t is not None:
+                    # The stack walk only needs the callee's epilogue `ret N`, which is
+                    # independent of the incoming-register convention that may make the
+                    # callee uncallable as an adapter. `classify_abi` accepts `pops` when
+                    # `ret N` proves it and the frame walk did not fail on an unproven stack.
+                    rp = int(raw_t.get("pops") or 0)
+                    if not raw_t.get("stack_fail") or (
+                            rp > 0 and raw_t.get("stack_args") == rp):
+                        pops = rp
+                if pops is None:
                     return None
-                pops = int(tm.get("pops") or 0)
                 depth += pops
                 # Consume the trailing argument words of this call's run (same generation);
                 # caller-cleaned words stay on the tracked stack under the next run.
@@ -2780,24 +2939,55 @@ def after_call_cleanup(d, insn):
                 if not emit(addr + step.size):
                     return None
             else:
-                # Absolute dword slot: only the kernel thunk table has a proven convention
-                # (stdcall: the callee pops every argument pushed since the last call). A
-                # slot in `.data` has no evidence here and stays unknown.
-                if ops[0].type != OP_MEM or ops[0].mem.base != 0 or ops[0].mem.index != 0:
-                    return None
-                slot = ops[0].mem.disp & 0xFFFFFFFF
-                if not is_kernel_slot(slot):
-                    return None
-                kept = list(stack)
-                taken = 0
-                while kept and kept[-1][0] == "val" and kept[-1][2] == gen:
-                    kept.pop()
-                    taken += 1
-                stack = tuple(kept)
-                depth += taken
-                gen += 1
-                if not emit(addr + step.size):
-                    return None
+                if ops[0].type == OP_REG or (ops[0].type == OP_MEM
+                                             and (ops[0].mem.base != 0 or ops[0].mem.index != 0)):
+                    # Indirect call to a runtime address (a vtable slot or a register). The
+                    # callee's epilogue is not in the bytes, but the body's own next stack
+                    # instruction is: an immediate `add esp,4n` or a `pop r` right after the
+                    # call is the caller cleaning the arguments; anything else leaves the
+                    # trailing argument words to the callee (the VC++ thiscall shape).
+                    follow = by_addr.get(addr + step.size)
+                    caller_cleans = follow is not None and (
+                        (follow.mnemonic == "add"
+                         and follow.op_str.replace(" ", "").startswith("esp,"))
+                        or follow.mnemonic == "pop")
+                    if not caller_cleans:
+                        kept = list(stack)
+                        taken = 0
+                        while kept and kept[-1][0] == "val" and kept[-1][2] == gen:
+                            kept.pop()
+                            taken += 1
+                        stack = tuple(kept)
+                        depth += taken
+                    gen += 1
+                    if not emit(addr + step.size):
+                        return None
+                else:
+                    # Absolute dword slot: only the kernel thunk table has a proven convention
+                    # (stdcall: the callee pops every argument pushed since the last call). A
+                    # slot in `.data` has no evidence here and stays unknown.
+                    if ops[0].type != OP_MEM or ops[0].mem.base != 0 or ops[0].mem.index != 0:
+                        return None
+                    slot = ops[0].mem.disp & 0xFFFFFFFF
+                    if slot == 0x0042ED98:
+                        # The default release hook (EV-0302): a caller-cleaned `__cdecl`
+                        # function; its argument words stay on the stack until `add esp`/`pop`.
+                        gen += 1
+                        if not emit(addr + step.size):
+                            return None
+                    elif not is_kernel_slot(slot):
+                        return None
+                    else:
+                        kept = list(stack)
+                        taken = 0
+                        while kept and kept[-1][0] == "val" and kept[-1][2] == gen:
+                            kept.pop()
+                            taken += 1
+                        stack = tuple(kept)
+                        depth += taken
+                        gen += 1
+                        if not emit(addr + step.size):
+                            return None
         else:
             if mnemonic == "push":
                 depth -= 1
@@ -2840,6 +3030,8 @@ def after_call_cleanup(d, insn):
                     stack = stack + (("val", "", gen),) * words
                 else:
                     return None
+            elif mnemonic == "lea" and op_str in ("esp,[esp]", "esp,[esp+0]"):
+                pass             # alignment `lea esp,[esp]`: a no-op, not a frame restore
             elif mnemonic in ("mov", "lea", "xchg") and op_str.startswith("esp,"):
                 return None
             elif mnemonic in ("pusha", "pushad", "popa", "popad", "pushfd", "pushf",
@@ -2921,6 +3113,93 @@ def slot_call(d, dr, insn, tag):
     cast = (f"reinterpret_cast<{alias}>("
             f"static_cast<uintptr_t>(guest::ref<uint32_t>(0x{slot:08X}u)))")
     call_expr = f"{cast}({', '.join(args)})" if args else f"{cast}()"
+    call_result(d, call_expr, tag)
+
+
+def indirect_call(d, dr, insn, tag):
+    """`call dword ptr [base+disp]`, `call dword ptr [base+index*scale+disp]` or `call reg`.
+
+    The target is a runtime value (usually a vtable slot read through `guest::ref`), so the
+    translation keeps the indirection and names the convention from the body's own cleanup,
+    exactly like `slot_call`. The call itself goes through `rc::guest_thiscallN` when the
+    callee pops its stack words and ECX carries the receiver; a caller-cleaned call keeps the
+    wide `uint64_t` result through a per-site alias cast.
+    """
+    op = insn.operands[0]
+    if op.type == OP_REG:
+        target_expr = insn.reg_name(op.reg)
+        shape = f"reg:{target_expr}"
+    else:
+        target_expr = dr.mem(d, insn, 0, 4, "uint32_t")
+        if target_expr is None:
+            d.todo(f"indirect call at {tag}: the target memory operand is not modelled", tag)
+            d.pushed.clear()
+            d.argbase = None
+            d.esp = None
+            return
+        shape = f"mem:{insn.op_str.replace(' ', '')}"
+    start = d.argbase if d.argbase is not None else len(d.pushed)
+    if None in d.pushed[start:]:
+        d.todo(f"indirect call [{shape}] at {tag}: a pushed word is not modelled", tag)
+        del d.pushed[start:]
+        d.argbase = None
+        d.esp = None
+        return
+    args = list(reversed(d.pushed[start:]))
+    removed = after_call_cleanup(d, insn)
+    if removed is None:
+        d.todo(f"indirect call [{shape}] at {tag}: the body's cleanup does not say who pops "
+               f"the {len(args)} word(s)", tag)
+        del d.pushed[start:]
+        d.argbase = None
+        d.esp = None
+        return
+    if removed == len(args):
+        pops = 0                 # the body's own `add esp,4n` is the caller's cleanup
+    elif removed == 0:
+        pops = len(args)         # nothing here removes them: the callee's `ret 4n` does
+    else:
+        d.todo(f"indirect call [{shape}] at {tag}: the cleanup removes {removed} of the "
+               f"{len(args)} word(s) this body pushed", tag)
+        del d.pushed[start:]
+        d.argbase = None
+        d.esp = None
+        return
+    if pops:
+        del d.pushed[start:]
+        d.argbase = None
+        if d.esp is not None:
+            d.esp += 4 * pops
+    have_ecx = d.ecx_live or "ecx" in d.regs
+    if pops <= 10 and have_ecx and (pops or not args):
+        # `pops == len(args)` with words: a thiscallN callee.  No words at all with ECX
+        # live: a thiscall0 callee.  Words the caller cleans are not thiscall.
+        d.regs.add("eax")
+        d.last_call = f"indirect[{shape}]"
+        d.calls.append({
+            "target": None, "kind": f"icall_thiscall{pops}", "pops": pops,
+            "arg_words": len(args), "arg_exprs": list(args), "ecx": True, "edx": False,
+        })
+        d.line(f"eax = rc::guest_thiscall{pops}({target_expr})(ecx"
+               + "".join(f", {a}" for a in args) + ");", tag)
+        return
+    if pops > 10 and have_ecx:
+        d.todo(f"indirect call [{shape}] at {tag}: pops {pops} words, runtime adapters cover "
+               f"only 0..10", tag)
+        return
+    alias = f"Fn_icall_{tag}"
+    arg_types = ", ".join(["uint32_t"] * len(args)) if args else "void"
+    declaration = (f"using {alias} = uint64_t("
+                   f"{'__stdcall' if pops else '__cdecl'}*)({arg_types});")
+    if declaration not in d.aliases:
+        d.aliases.append(declaration)
+    cast = f"reinterpret_cast<{alias}>(static_cast<uintptr_t>({target_expr}))"
+    call_expr = f"{cast}({', '.join(args)})" if args else f"{cast}()"
+    d.last_call = f"indirect[{shape}]"
+    d.calls.append({
+        "target": None, "kind": "icall_stdcall" if pops else "icall_cdecl", "pops": pops,
+        "arg_words": len(args), "arg_exprs": list(args), "ecx": False, "edx": False,
+    })
     call_result(d, call_expr, tag)
 
 
@@ -3028,6 +3307,8 @@ def call(d, dr, insn, adapters, tag):
         return slot_call(d, dr, insn, tag)
     target = ops[0].imm & 0xFFFFFFFF if ops and ops[0].type == dr.op_imm else None
     if target is None:
+        if ops and (ops[0].type == dr.op_mem or ops[0].type == OP_REG):
+            return indirect_call(d, dr, insn, tag)
         d.todo(f"indirect call at {tag}: the stand needs a logger stub", tag)
         d.pushed.clear()
         d.esp = None

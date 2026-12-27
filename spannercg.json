@@ -1,0 +1,21 @@
+{
+  "repoId": "bfmc-recomp",
+  "exclude": [
+    "source_code/02_ghidra/**",
+    "source_code/07_kuna/**",
+    "src/recomp/functions/draftpool_*.cpp",
+    "src/recomp/functions/draftpool.h",
+    "build/**",
+    "build-pilot/**",
+    "build-*/**",
+    "assets/**",
+    "game/**",
+    "iso/**",
+    "saves/**",
+    "out/**",
+    "tools/scratch/**",
+    "tools/.tools/**",
+    "**/__pycache__/**",
+    ".spannercg/**"
+  ]
+}

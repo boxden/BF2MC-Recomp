@@ -111,6 +111,7 @@ NS_HEADER = {
     "crt": "crt.h",
     "ctype": "ctype.h",
     "d3d": "d3d.h",
+    "draftpool": "draftpool.h",
     "fsm": "fsm.h",
     "hash": "hash.h",
     "hmap": "hmap.h",
@@ -1552,7 +1553,9 @@ def guest_signature(va: int):
             disp_m = re.search(r"EBP\s*\+\s*0x([0-9a-fA-F]+)", inner)
             if disp_m:
                 disp = int(disp_m.group(1), 16)
-                if disp >= 0x8 and (disp - 0x8) % 4 == 0:
+                # Kuna prints a negative frame offset as an unsigned 32-bit displacement
+                # (`[EBP + 0xffffff7c]`), which is below EBP, not argument word 1,073,741,824.
+                if 0x8 <= disp < 0x80000000 and (disp - 0x8) % 4 == 0:
                     frame_args = max(frame_args, (disp - 0x8) // 4 + 1)
     stack_args = pops or frame_args
     # ECX is an object pointer if the body *uses* the value — as a memory base (`[ECX+0x8]`),
@@ -3289,6 +3292,10 @@ def cmd_sync(args) -> int:
                                    if value not in ids] if ids else []
     data["evidence_unique"] = n["evidence"]
     data["last_evidence"] = n["last_evidence"]
+    data["updated"] = datetime.date.today().isoformat()
+    head = gate_commit()
+    if head:
+        data["commit"] = head
     for gate in data.get("gates", []):
         if gate["name"] == "recomp_check":
             gate["result"] = f"{n['functions']}/{n['functions']}"

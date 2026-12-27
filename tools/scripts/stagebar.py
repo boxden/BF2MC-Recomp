@@ -44,10 +44,11 @@ FULL = "\u2588"
 EMPTY = "\u2591"
 
 
-def measured() -> dict[str, int]:
+def measured(translated: int | None = None) -> dict[str, int]:
     with CODEMAP.open(encoding="utf-8", errors="replace") as handle:
         total = sum(1 for _ in csv.DictReader(handle))
-    translated = len(cycle.translations())
+    if translated is None:
+        translated = len(cycle.translations())
     text = EVIDENCE.read_text(encoding="utf-8", errors="replace")
     ids = re.findall(r"^## (EV-\d{4})", text, re.M)
     return {
@@ -70,8 +71,8 @@ def bar(done: int, total: int) -> str:
     return FULL * filled + EMPTY * (WIDTH - filled)
 
 
-def render() -> str:
-    m = measured()
+def render(translated: int | None = None) -> str:
+    m = measured(translated)
     done, count, rows = stages()
     pct = 0.0 if not m["total"] else 100.0 * m["translated"] / m["total"]
     current = next((f"{mid} {title}" for mid, title, state in rows if state != "done"),

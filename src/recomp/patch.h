@@ -52,7 +52,9 @@ struct Patch {
 // one of them in one run and fails when the count does not come back, so a table that
 // is too small reads as "N probes not installed" instead of what it is. 2048 was the
 // budget from EV-0394 until the deleting-destructor crop took the set past it.
-inline constexpr size_t kPatchCapacity = 8192;
+// The draft-pool wave takes the set past 8 192 patchable bodies (8 187 at EV-9833, 5 slots
+// left); 32 768 leaves room for the remaining pool and costs 768 KB of static storage.
+inline constexpr size_t kPatchCapacity = 32768;
 
 // Installs `fn` over its guest VA. `target` is the C++ translation and must match
 // `fn.abi`. Returns false (and leaves the image untouched) when the function is
