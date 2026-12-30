@@ -4,7 +4,7 @@ namespace hle {
 
 
 DWORD WINAPI ApuPumpThread(void*) {
-  rt::log_line("[apu] GP-DSP pump running");
+  rt::log_line("[apu] GP-DSP pump running tid=%lu", GetCurrentThreadId());
   for (;;) {
     if (g_apu_stop != nullptr) {
       const DWORD wait = WaitForSingleObject(g_apu_stop, 1);
@@ -46,7 +46,8 @@ void RegisterApuPage(uint32_t va) {
   std::call_once(g_apu_once, [] {
     g_apu_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_apu_thread = CreateThread(nullptr, 0, ApuPumpThread, nullptr, 0, nullptr);
-    rt::log_line("[apu] GP-DSP pump thread %p", g_apu_thread);
+    rt::log_line("[apu] GP-DSP pump thread %p tid=%lu", g_apu_thread,
+                 g_apu_thread != nullptr ? GetThreadId(g_apu_thread) : 0u);
   });
   std::lock_guard<std::mutex> lock(g_apu_mutex);
   for (const ApuPage& known : g_apu_pages) {
@@ -290,6 +291,21 @@ void CommitRange(uint32_t base, uint32_t size) {
     return;
   }
   std::lock_guard<std::mutex> lock(g_commit_mutex);
+  // EV-9843: the CRT heap commits page by page; skip the vector rebuild when
+  // nothing is decommitted or no decommitted range intersects the commit.
+  if (g_decommitted.empty()) {
+    return;
+  }
+  bool overlaps = false;
+  for (const PageRange& range : g_decommitted) {
+    if (std::max(start, range.start) < std::min(end, range.end)) {
+      overlaps = true;
+      break;
+    }
+  }
+  if (!overlaps) {
+    return;
+  }
   std::vector<PageRange> remaining;
   for (const PageRange& range : g_decommitted) {
     const uint32_t lo = std::max(start, range.start);
@@ -326,11 +342,13 @@ uint32_t __stdcall K_NtAllocateVirtualMemory(uint32_t base_ptr, uint32_t zero_bi
     const uint32_t bytes = PageEnd(0, size == 0 ? 0x1000 : size);
     allocated = guest::alloc(bytes, 0x1000);
     size = bytes;
-    if (base_ptr != 0) {
-      guest::ref<uint32_t>(base_ptr) = allocated;
-    }
-    if (region_ptr != 0) {
-      guest::ref<uint32_t>(region_ptr) = bytes;
+    if (allocated != 0) {
+      if (base_ptr != 0) {
+        guest::ref<uint32_t>(base_ptr) = allocated;
+      }
+      if (region_ptr != 0) {
+        guest::ref<uint32_t>(region_ptr) = bytes;
+      }
     }
   } else {
     // EV-0041: NT commits at page granularity and writes BaseAddress /

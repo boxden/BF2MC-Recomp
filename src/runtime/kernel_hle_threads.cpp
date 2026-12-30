@@ -5,6 +5,7 @@ namespace hle {
 
 DWORD WINAPI GuestThreadProc(LPVOID param) {
   auto* pack = static_cast<ThreadPack*>(param);
+  rt::log_line("[thread] proc tid=%lu", GetCurrentThreadId());
   // Guest threads do the frame's real work alongside host helpers (shade
   // pool, vblank, audio); keep them ahead of background helpers in the
   // scheduler so a busy helper cannot starve the render path.
@@ -48,6 +49,7 @@ uint32_t __stdcall K_PsCreateSystemThreadEx(uint32_t out_handle, uint32_t extens
                                             uint32_t system_thread, uint32_t trampoline) {
   teb::HostScope host_scope;
   LogCall("PsCreateSystemThreadEx", out_handle, stack_size, tls_size, start_routine);
+  rt::log_line("[knl] PsCreateSystemThreadEx caller tid=%lu", GetCurrentThreadId());
   rt::log_line("[knl]   PsCreateSystemThreadEx ctx=%08X trampoline=%08X flags=%08X ext=%X "
                "sys=%u tid_out=%08X",
                start_context, trampoline, flags, extension_size, system_thread,
@@ -65,6 +67,7 @@ uint32_t __stdcall K_PsCreateSystemThreadEx(uint32_t out_handle, uint32_t extens
     delete pack;
     return 0xC0000017u;
   }
+  rt::log_line("[knl] guest thread handle=%p tid=%lu", thread, GetThreadId(thread));
   guest::ref<uint32_t>(out_handle) = AddHandle(ObjType::Thread, thread);
   {
     // Keep our own reference: the guest usually closes the thread handle right

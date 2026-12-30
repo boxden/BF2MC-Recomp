@@ -20,6 +20,7 @@ int64_t NowFileTime100ns() {
 
 DWORD WINAPI TimerThreadProc(LPVOID param) {
   auto* state = static_cast<TimerState*>(param);
+  rt::log_line("[knl] timer proc tid=%lu", GetCurrentThreadId());
   for (;;) {
     int64_t due = 0;
     {
@@ -90,6 +91,7 @@ uint32_t __stdcall K_NtCreateTimer(uint32_t out_handle, uint32_t attributes, uin
   }
   state->thread = CreateThread(nullptr, 0, TimerThreadProc, state, 0, nullptr);
   if (state->thread != nullptr) {
+    rt::log_line("[knl] timer thread tid=%lu", GetThreadId(state->thread));
     CloseHandle(state->thread);
   }
   const uint32_t handle = AddHandle(ObjType::Timer, event);

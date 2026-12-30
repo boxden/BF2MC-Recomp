@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
-#include <mutex>
 #include <vector>
 
 #include "runtime/log.h"
@@ -44,7 +43,28 @@ void DumpRegions(uint32_t from, uint32_t to) {
     }
   }
 }
-std::mutex g_arena_mutex;
+// A CRITICAL_SECTION, not std::mutex: an armed-VEH longjmp out of a faulting guest body can
+// abandon the lock while held by this thread. std::mutex then throws std::system_error
+// (E06D7363, error 5) on the next same-thread lock; a CRITICAL_SECTION stays owned by the
+// thread and re-enters, and EnterCriticalSection never throws.
+struct ArenaLock {
+  CRITICAL_SECTION cs;
+  ArenaLock() { InitializeCriticalSectionAndSpinCount(&cs, 400); }
+  ~ArenaLock() { DeleteCriticalSection(&cs); }
+  ArenaLock(const ArenaLock&) = delete;
+  ArenaLock& operator=(const ArenaLock&) = delete;
+};
+ArenaLock& arena_lock() {
+  static ArenaLock lock;
+  return lock;
+}
+struct LockGuard {
+  CRITICAL_SECTION* cs;
+  explicit LockGuard(CRITICAL_SECTION* section) : cs(section) { EnterCriticalSection(cs); }
+  ~LockGuard() { LeaveCriticalSection(cs); }
+  LockGuard(const LockGuard&) = delete;
+  LockGuard& operator=(const LockGuard&) = delete;
+};
 uint32_t g_arena_cursor = 0;
 uint32_t g_arena_end = 0;
 
@@ -178,7 +198,7 @@ uint32_t alloc(size_t size, size_t align) {
   if (align == 0) {
     align = 16;
   }
-  std::lock_guard<std::mutex> lock(g_arena_mutex);
+  LockGuard lock(&arena_lock().cs);
   const uint32_t aligned = static_cast<uint32_t>(RoundUp(g_arena_cursor, align));
   const uint32_t next = aligned + static_cast<uint32_t>(RoundUp(size, 16));
   if (next > g_arena_end) {

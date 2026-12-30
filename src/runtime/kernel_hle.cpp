@@ -88,6 +88,7 @@ bool init() {
   struct KernelTickThread {
     static DWORD WINAPI Proc(void*) {
       const ULONGLONG base = GetTickCount64();
+      rt::log_line("[hle] kernel tick proc tid=%lu", GetCurrentThreadId());
       HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
                                             CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                             TIMER_ALL_ACCESS);
@@ -124,7 +125,8 @@ bool init() {
       g_kernel_tick_stop != nullptr
           ? CreateThread(nullptr, 0x10000, KernelTickThread::Proc, nullptr, 0, nullptr)
           : nullptr;
-  rt::log_line("[hle] kernel tick thread %p", g_kernel_tick_thread);
+  rt::log_line("[hle] kernel tick thread %p tid=%lu", g_kernel_tick_thread,
+               g_kernel_tick_thread != nullptr ? GetThreadId(g_kernel_tick_thread) : 0u);
 
   // The guest kernel tick is a 1 ms one-shot timer re-armed by its handler. The
   // default host scheduler quantum is ~15.6 ms, which stretched every guest

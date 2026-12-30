@@ -53,6 +53,7 @@ void SampleMoviePump(const CONTEXT& c) {
 
 DWORD WINAPI SamplerProc(LPVOID param) {
   const DWORD interval = static_cast<DWORD>(reinterpret_cast<uintptr_t>(param));
+  rt::log_line("[diag] sampler proc tid=%lu interval=%lu", GetCurrentThreadId(), interval);
   while (g_sampler_running.load()) {
     Sleep(interval);
     std::vector<HANDLE> threads;
@@ -105,6 +106,7 @@ void start_sampler(uint32_t interval_ms) {
       nullptr, 0, SamplerProc,
       reinterpret_cast<LPVOID>(static_cast<uintptr_t>(interval_ms)), 0, nullptr);
   if (thread != nullptr) {
+    rt::log_line("[diag] EIP sampler tid=%lu", GetThreadId(thread));
     CloseHandle(thread);
   }
   rt::log_line("[diag] EIP sampler started (%u ms)", interval_ms);
